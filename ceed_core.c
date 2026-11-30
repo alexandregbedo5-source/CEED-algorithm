@@ -461,3 +461,53 @@ void ceed_state_destroy(ceed_state_t *st) {
     explicit_bzero(st, sizeof(*st));
     free(st);
 }
+
+/* ===== HMAC-SHA256 autonome (pour authentification des métadonnées) ===== */
+
+static void hmac_sha256_inner(const uint8_t *key, size_t key_len,
+                              const uint8_t *data, size_t data_len,
+                              uint8_t out[32]) {
+    uint8_t k_pad[64];
+    memset(k_pad, 0, 64);
+    if (key_len > 64) {
+        ceed_sha256(key, key_len, k_pad);
+    } else {
+        memcpy(k_pad, key, key_len);
+    }
+
+    uint8_t ipad[64], opad[64];
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = k_pad[i] ^ 0x36;
+        opad[i] = k_pad[i] ^ 0x5C;
+    }
+
+    size_t inner_len = 64 + data_len;
+    uint8_t *inner = malloc(inner_len > 0 ? inner_len : 1);
+    if (!inner) return;
+    memcpy(inner, ipad, 64);
+    memcpy(inner + 64, data, data_len);
+
+    uint8_t inner_hash[32];
+    ceed_sha256(inner, inner_len, inner_hash);
+    explicit_bzero(inner, inner_len);
+    free(inner);
+
+    uint8_t outer[64 + 32];
+    memcpy(outer, opad, 64);
+    memcpy(outer + 64, inner_hash, 32);
+
+    ceed_sha256(outer, 64 + 32, out);
+    explicit_bzero(ipad, 64);
+    explicit_bzero(opad, 64);
+    explicit_bzero(k_pad, 64);
+    explicit_bzero(outer, sizeof(outer));
+    explicit_bzero(inner_hash, 32);
+}
+
+int ceed_compute_mac(const uint8_t *key, size_t key_len,
+                     const uint8_t *data, size_t data_len,
+                     uint8_t out[32]) {
+    if (!key || key_len == 0 || !data || data_len == 0 || !out) return -1;
+    hmac_sha256_inner(key, key_len, data, data_len, out);
+    return 0;
+}

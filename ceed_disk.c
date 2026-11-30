@@ -1,6 +1,7 @@
 #include "ceed_disk.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +36,20 @@ static int read_all_fd(int fd, uint8_t *buf, size_t len) {
     return 0;
 }
 
-/* ===== Écriture sécurisée (format binaire portable sans pointeurs) ===== */
+/* ===== Écriture sécurisée (format binaire portable sans pointeurs) =====
+ *
+ * Écriture atomique : on écrit d'abord dans un fichier temporaire unique
+ * (suffixe .tmp.<pid>), puis on renomme atomiquement sur la cible finale.
+ * Ainsi, une lecture concurrente ne voit jamais un fichier partiellement
+ * écrit. Les permissions sont forcées à 0600 même si le fichier cible
+ * existait déjà avec d'autres permissions.
+ *
+ * AVERTISSEMENT : unlink() supprime l'entrée de répertoire, mais ne
+ * garantit PAS l'effacement physique des données sur un SSD, un système
+ * de fichiers journalisé (Copy-on-Write), ou un support avec wear-leveling.
+ * La suppression sur disque est une commodité, pas une destruction
+ * physique certifiée.
+ */
 
 int ceed_disk_write(const ceed_state_t *st, const char *filename) {
     if (!st || !filename) return -1;
@@ -44,26 +58,47 @@ int ceed_disk_write(const ceed_state_t *st, const char *filename) {
     size_t ser_len = 0;
     if (ceed_serialize(st, &ser, &ser_len) != 0) return -1;
 
-    int fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    /* Nom de fichier temporaire unique pour éviter les conditions de course */
+    char tmpname[PATH_MAX];
+    snprintf(tmpname, sizeof(tmpname), "%s.tmp.%ld", filename, (long)getpid());
+
+    int fd = open(tmpname, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         explicit_bzero(ser, ser_len);
         free(ser);
         return -1;
     }
 
+    /* Forcer les permissions même si le fichier existait déjà */
+    fchmod(fd, 0600);
+
     int rc = write_all_fd(fd, ser, ser_len);
     if (rc == 0 && fsync(fd) < 0) {
-        /* fsync peut échouer sur certains FS virtuels, on ignore si errno == EINVAL */
         if (errno != EINVAL) rc = -1;
     }
     close(fd);
+
+    if (rc == 0) {
+        /* Rename atomique : la cible est remplacée d'un seul coup */
+        if (rename(tmpname, filename) < 0) {
+            unlink(tmpname);
+            rc = -1;
+        }
+    } else {
+        unlink(tmpname);
+    }
 
     explicit_bzero(ser, ser_len);
     free(ser);
     return rc;
 }
 
-/* ===== Lecture destructive ===== */
+/* ===== Lecture destructive =====
+
+ * La lecture efface l'état en mémoire après déchiffrement, puis supprime
+ * le fichier sur disque. Comme pour l'écriture, unlink() ne garantit pas
+ * l'effacement physique des supports modernes.
+ */
 
 ssize_t ceed_disk_read(const char *filename, const uint8_t *session_key,
                        size_t key_len, uint8_t *out, size_t out_max) {
@@ -108,7 +143,9 @@ ssize_t ceed_disk_read(const char *filename, const uint8_t *session_key,
     ceed_state_destroy(state);
 
     /* Toute tentative de déchiffrement (succès ou clé fausse/altération)
-       détruit également la copie sur disque pour empêcher le brute-force. */
+       détruit également la copie sur disque pour empêcher le brute-force.
+       ATTENTION : unlink supprime l'entrée de répertoire mais ne garantit
+       pas l'effacement physique (SSD, CoW, journaling). */
     if (burned) {
         unlink(filename);
     }

@@ -8,15 +8,25 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time.h>
 
 #define DEFAULT_PORT 9999
 #define BACKLOG      5
+#define CEED_SESSION_TIMEOUT_SEC 30   /* durée maximale d'une session client */
 
 static volatile sig_atomic_t running = 1;
 
 static void handle_sigint(int sig) {
     (void)sig;
     running = 0;
+}
+
+/* Timeout global de session : utilise alarm() pour interrompre les appels
+   bloquants si la session dure trop longtemps. */
+static volatile sig_atomic_t session_deadline = 0;
+static void handle_session_alarm(int sig) {
+    (void)sig;
+    session_deadline = 1;
 }
 
 static void handle_client(int client_fd, const uint8_t *psk, size_t psk_len) {
@@ -26,23 +36,30 @@ static void handle_client(int client_fd, const uint8_t *psk, size_t psk_len) {
     uint8_t shared[CEED_X25519_KEY_SIZE] = {0};
     uint8_t session_key[CEED_SESSION_KEY_SIZE] = {0};
     uint8_t auth_key[CEED_SESSION_KEY_SIZE] = {0};
-    uint8_t plain[4096];
+    uint8_t *plain = NULL;
+
+    /* Timeout global de session */
+    struct sigaction sa_alarm;
+    memset(&sa_alarm, 0, sizeof(sa_alarm));
+    sa_alarm.sa_handler = handle_session_alarm;
+    sigaction(SIGALRM, &sa_alarm, NULL);
+    alarm(CEED_SESSION_TIMEOUT_SEC);
 
     ceed_net_set_timeout(client_fd, CEED_NET_TIMEOUT_SEC);
 
     if (ceed_x25519_keypair(srv_pub, srv_priv) != 0) {
-        fprintf(stderr, "[CEED Serveur] Echec generation cle X25519\n");
+        fprintf(stderr, "[CEED Serveur] Echec generation cle X25519\\n");
         goto cleanup;
     }
     if (ceed_net_send(client_fd, srv_pub, sizeof(srv_pub)) != 0) {
-        fprintf(stderr, "[CEED Serveur] Echec envoi cle publique\n");
+        fprintf(stderr, "[CEED Serveur] Echec envoi cle publique\\n");
         goto cleanup;
     }
 
     uint8_t *cli_pub_raw = NULL;
     ssize_t cli_pub_len = ceed_net_recv(client_fd, &cli_pub_raw);
     if (cli_pub_len != CEED_X25519_KEY_SIZE || !cli_pub_raw) {
-        fprintf(stderr, "[CEED Serveur] Echec reception cle publique (%zd)\n",
+        fprintf(stderr, "[CEED Serveur] Echec reception cle publique (%zd)\\n",
                 cli_pub_len);
         free(cli_pub_raw);
         goto cleanup;
@@ -51,14 +68,14 @@ static void handle_client(int client_fd, const uint8_t *psk, size_t psk_len) {
     free(cli_pub_raw);
 
     if (ceed_x25519_dh(srv_priv, cli_pub, shared) != 0) {
-        fprintf(stderr, "[CEED Serveur] Echec ECDH X25519 (cle invalide)\n");
+        fprintf(stderr, "[CEED Serveur] Echec ECDH X25519 (cle invalide)\\n");
         goto cleanup;
     }
     explicit_bzero(srv_priv, sizeof(srv_priv));
 
     if (ceed_kex_derive_keys(shared, psk, psk_len, srv_pub, cli_pub,
                              session_key, auth_key) != 0) {
-        fprintf(stderr, "[CEED Serveur] Echec KDF HKDF-SHA256\n");
+        fprintf(stderr, "[CEED Serveur] Echec KDF HKDF-SHA256\\n");
         goto cleanup;
     }
     explicit_bzero(shared, sizeof(shared));
@@ -68,7 +85,7 @@ static void handle_client(int client_fd, const uint8_t *psk, size_t psk_len) {
     if (ceed_kex_compute_auth_tag(auth_key, "CEED-SRV-AUTH-v2",
                                   srv_pub, cli_pub, srv_tag) != 0 ||
         ceed_net_send(client_fd, srv_tag, sizeof(srv_tag)) != 0) {
-        fprintf(stderr, "[CEED Serveur] Echec envoi tag authentification\n");
+        fprintf(stderr, "[CEED Serveur] Echec envoi tag authentification\\n");
         goto cleanup;
     }
 
@@ -77,62 +94,82 @@ static void handle_client(int client_fd, const uint8_t *psk, size_t psk_len) {
     if (cli_tag_len != CEED_AUTH_TAG_SIZE || !cli_tag_raw ||
         ceed_kex_verify_auth_tag(auth_key, "CEED-CLI-AUTH-v2",
                                  srv_pub, cli_pub, cli_tag_raw) != 0) {
-        fprintf(stderr, "[CEED Serveur] Echec authentification client (PSK/MITM)\n");
+        fprintf(stderr, "[CEED Serveur] Echec authentification client (PSK/MITM)\\n");
         free(cli_tag_raw);
         goto cleanup;
     }
     free(cli_tag_raw);
     explicit_bzero(auth_key, sizeof(auth_key));
 
-    printf("[CEED Serveur] Cle de session etablie (HKDF-SHA256, %s)\n",
+    printf("[CEED Serveur] Cle de session etablie (HKDF-SHA256, %s)\\n",
            (psk && psk_len > 0) ? "PSK authentifie" : "sans PSK");
 
     /* Réception de l'état CEED sérialisé (sans clé) */
     uint8_t *ser = NULL;
     ssize_t ser_len = ceed_net_recv(client_fd, &ser);
     if (ser_len <= 0 || !ser) {
-        fprintf(stderr, "[CEED Serveur] Echec reception etat CEED (%zd)\n",
+        fprintf(stderr, "[CEED Serveur] Echec reception etat CEED (%zd)\\n",
                 ser_len);
         free(ser);
         goto cleanup;
     }
-    printf("[CEED Serveur] Recu %zd octets d'etat CEED\n", ser_len);
+    printf("[CEED Serveur] Recu %zd octets d'etat CEED\\n", ser_len);
 
     ceed_state_t *st = NULL;
     if (ceed_deserialize(&st, ser, (size_t)ser_len) != 0) {
-        fprintf(stderr, "[CEED Serveur] Echec deserialisation (format invalide)\n");
+        fprintf(stderr, "[CEED Serveur] Echec deserialisation (format invalide)\\n");
         free(ser);
         goto cleanup;
     }
     free(ser);
 
-    printf("[CEED Serveur] Deserialise OK: payload_len=%zu boosted=%zu collapsed=%d n=%zu\n",
+    printf("[CEED Serveur] Deserialise OK: payload_len=%zu boosted=%zu collapsed=%d n=%zu\\n",
            st->payload_len, st->boosted_count, st->collapsed, st->n);
 
-    /* Déchiffrement AEAD destructif directement avec session_key */
+    /* Validation de la taille avant allocation du buffer de sortie */
+    if (st->payload_len > CEED_MAX_PAYLOAD_SIZE) {
+        fprintf(stderr, "[CEED Serveur] Payload trop grand (%zu > %u)\\n",
+                st->payload_len, CEED_MAX_PAYLOAD_SIZE);
+        ceed_state_destroy(st);
+        goto cleanup;
+    }
+
+    /* Allocation dynamique : le buffer correspond exactement au payload */
+    plain = malloc(st->payload_len > 0 ? st->payload_len : 1);
+    if (!plain) {
+        fprintf(stderr, "[CEED Serveur] Echec allocation buffer decharge\\n");
+        ceed_state_destroy(st);
+        goto cleanup;
+    }
+
+    /* Déchiffrement AEAD destructif avec buffer correctement dimensionné */
     ssize_t pt_len = ceed_decrypt(st, session_key, sizeof(session_key),
-                                  plain, sizeof(plain));
+                                  plain, st->payload_len);
     if (pt_len < 0) {
-        fprintf(stderr, "[CEED Serveur] Echec dechiffrement AEAD CEED\n");
+        fprintf(stderr, "[CEED Serveur] Echec dechiffrement AEAD CEED\\n");
         ceed_state_destroy(st);
         goto cleanup;
     }
 
     printf("[CEED Serveur] Message recu (%zd octets) : ", pt_len);
     fwrite(plain, 1, (size_t)pt_len, stdout);
-    printf("\n");
-    printf("[CEED Serveur] Etat detruit : %s\n", st->collapsed ? "OUI" : "NON");
+    printf("\\n");
+    printf("[CEED Serveur] Etat detruit : %s\\n", st->collapsed ? "OUI" : "NON");
     ceed_state_destroy(st);
 
     const uint8_t ack[] = "OK";
     ceed_net_send(client_fd, ack, 2);
 
 cleanup:
+    alarm(0);
     explicit_bzero(srv_priv, sizeof(srv_priv));
     explicit_bzero(shared, sizeof(shared));
     explicit_bzero(session_key, sizeof(session_key));
     explicit_bzero(auth_key, sizeof(auth_key));
-    explicit_bzero(plain, sizeof(plain));
+    if (plain) {
+        explicit_bzero(plain, st ? st->payload_len : 0);
+        free(plain);
+    }
 }
 
 int main(int argc, char *argv[]) {
@@ -148,15 +185,15 @@ int main(int argc, char *argv[]) {
         } else if (strcmp(argv[i], "-1") == 0) {
             once = 1;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s [-p port] [-k psk] [-1]\n", argv[0]);
+            printf("Usage: %s [-p port] [-k psk] [-1]\\n", argv[0]);
             return 0;
         } else {
-            fprintf(stderr, "Option inconnue: %s\n", argv[i]);
+            fprintf(stderr, "Option inconnue: %s\\n", argv[i]);
             return 1;
         }
     }
     if (port <= 0 || port > 65535) {
-        fprintf(stderr, "Port invalide: %d\n", port);
+        fprintf(stderr, "Port invalide: %d\\n", port);
         return 1;
     }
 
@@ -191,9 +228,9 @@ int main(int argc, char *argv[]) {
 
     size_t psk_len = psk ? strlen(psk) : 0;
     if (psk_len == 0) {
-        printf("[AVERTISSEMENT] Mode sans PSK : echange X25519 vulnerable aux attaques MITM actives.\n");
+        printf("[AVERTISSEMENT] Mode sans PSK : echange X25519 vulnerable aux attaques MITM actives.\\n");
     }
-    printf("[CEED Serveur] Ecoute sur le port %d (%s)\n",
+    printf("[CEED Serveur] Ecoute sur le port %d (%s)\\n",
            port, once ? "mode 1 connexion" : "Ctrl+C pour arreter");
 
     while (running) {
@@ -209,17 +246,17 @@ int main(int argc, char *argv[]) {
 
         char client_ip[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, sizeof(client_ip));
-        printf("[CEED Serveur] Connexion de %s:%d\n",
+        printf("[CEED Serveur] Connexion de %s:%d\\n",
                client_ip, ntohs(client_addr.sin_port));
 
         handle_client(client_fd, (const uint8_t *)psk, psk_len);
         close(client_fd);
-        printf("[CEED Serveur] Connexion terminee\n\n");
+        printf("[CEED Serveur] Connexion terminee\\n\\n");
 
         if (once) break;
     }
 
     close(server_fd);
-    printf("[CEED Serveur] Arret\n");
+    printf("[CEED Serveur] Arret\\n");
     return 0;
 }

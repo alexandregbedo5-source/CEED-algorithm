@@ -96,8 +96,23 @@ int ceed_state_set_key(ceed_state_t *st, const uint8_t *key, size_t key_len);
 /* Encode un message dans l'état (ChaCha20-Poly1305 + interférence dirigée). */
 int ceed_encode(ceed_state_t *st, const uint8_t *msg, size_t msg_len);
 
-/* Calcule l'empreinte d'interférence (sans inclure la clé secrète). */
+/* Calcule l'empreinte d'interférence (SHA-256).
+ *
+ * ATTENTION : cette empreinte est calculée SANS clé secrète. Elle permet
+ * de détecter une corruption accidentelle des données (bit-flip, coupure
+ * de fichier), mais elle NE CONSTITUE PAS une authentification
+ * cryptographique contre un attaquant actif : quiconque peut modifier les
+ * données et recalculer l'empreinte. Pour authentifier les métadonnées,
+ * utiliser ceed_compute_mac() avec une clé secrète partagée.
+ */
 int ceed_fingerprint(const ceed_state_t *st, uint8_t out[CEED_FP_SIZE]);
+
+/* Calcule un HMAC-SHA256 sur les données fournies avec la clé donnée.
+ * À utiliser pour authentifier les métadonnées (indices boostés, etc.)
+ * lorsque l'empreinte SHA-256 seule est insuffisante. */
+int ceed_compute_mac(const uint8_t *key, size_t key_len,
+                     const uint8_t *data, size_t data_len,
+                     uint8_t out[32]);
 
 /* Sérialisation / désérialisation portable v2 (la clé n'est PAS incluse).
    La sérialisation des états multi-destinataires n'est pas supportée. */

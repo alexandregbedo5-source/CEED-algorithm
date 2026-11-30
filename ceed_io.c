@@ -74,6 +74,9 @@ int ceed_serialize(const ceed_state_t *st, uint8_t **out_buf, size_t *out_len) {
     if (st->boosted_count > st->payload_len ||
         st->boosted_count > CEED_MAX_BOOSTED)
         return -1;
+    /* Rejet des états incohérents : une taille positive implique un pointeur valide */
+    if (st->payload_len > 0 && !st->payload) return -1;
+    if (st->boosted_count > 0 && !st->boosted_indices) return -1;
 
     size_t boosted_size, amplitudes_size, total;
     if (safe_mul(st->boosted_count, 8, &boosted_size) != 0) return -1;
