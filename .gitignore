@@ -1,0 +1,14 @@
+# Binaires
+test_ceed
+compare_rsa_ceed
+ceed_server
+ceed_client
+debug
+
+# Objets
+*.o
+
+# Éditeurs
+*.swp
+*.swo
+*~

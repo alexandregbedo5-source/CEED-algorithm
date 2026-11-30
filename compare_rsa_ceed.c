@@ -1,5 +1,5 @@
 /* =========================================================================
-   CEED vs RSA - Confrontation directe et reelle
+   CEED vs RSA — Confrontation directe et réelle
    Utilise l'API EVP moderne d'OpenSSL 3.0 pour RSA.
    ========================================================================= */
 
@@ -84,16 +84,12 @@ static int rsa_decrypt(EVP_PKEY *pkey, const uint8_t *ct, size_t ct_len,
     return 0;
 }
 
-/* ------------------------------------------------------------------------
-   CEED (bibliotheque existante)
-   ------------------------------------------------------------------------ */
+/* Nettoyage CEED */
 static void ceed_cleanup_state(ceed_state_t **st) {
     if (*st) { ceed_state_destroy(*st); *st = NULL; }
 }
 
-/* ------------------------------------------------------------------------
-   Affichage hex
-   ------------------------------------------------------------------------ */
+/* Affichage hex */
 static void print_hex(const uint8_t *data, size_t len) {
     for (size_t i = 0; i < len && i < 16; i++)
         printf("%02x", data[i]);
@@ -101,7 +97,7 @@ static void print_hex(const uint8_t *data, size_t len) {
 }
 
 /* ------------------------------------------------------------------------
-   TEST 1 : Chiffrement simple (meme message)
+   TEST 1 : Chiffrement simple (même message)
    ------------------------------------------------------------------------ */
 static void test_plain_encryption(EVP_PKEY *rsa, const uint8_t *msg, size_t msg_len) {
     printf("\n==============================================================\n");
@@ -109,7 +105,7 @@ static void test_plain_encryption(EVP_PKEY *rsa, const uint8_t *msg, size_t msg_
     printf("==============================================================\n");
     printf("Message (%zu octets): %s\n", msg_len, msg);
 
-    /* --- RSA --- */
+    /* RSA */
     uint8_t *rsa_ct = NULL; size_t rsa_ct_len = 0;
     long long t0 = now_us();
     if (rsa_encrypt(rsa, msg, msg_len, &rsa_ct, &rsa_ct_len) != 0) {
@@ -118,7 +114,7 @@ static void test_plain_encryption(EVP_PKEY *rsa, const uint8_t *msg, size_t msg_
     long long t1 = now_us();
     double rsa_enc_ms = (double)(t1 - t0) / 1000.0;
 
-    /* --- CEED --- */
+    /* CEED (ChaCha20-Poly1305 + interférence) */
     ceed_state_t *ceed_st = NULL;
     const uint8_t ckey[] = "CleSessionUltraSecrete2026Quantique!";
     t0 = now_us();
@@ -133,18 +129,14 @@ static void test_plain_encryption(EVP_PKEY *rsa, const uint8_t *msg, size_t msg_
     printf("\n--- RSA ---\n");
     printf("Temps chiffrement   : %.3f ms\n", rsa_enc_ms);
     printf("Taille ciphertext   : %zu octets\n", rsa_ct_len);
-    printf("Aperçu              : ");
-    print_hex(rsa_ct, rsa_ct_len);
-    printf("\n");
+    printf("Apercu              : "); print_hex(rsa_ct, rsa_ct_len); printf("\n");
 
     printf("\n--- CEED ---\n");
     printf("Temps chiffrement   : %.3f ms\n", ceed_enc_ms);
     printf("Taille etat (serie) : %zu octets\n", ceed_ser_len);
-    printf("Aperçu              : ");
-    print_hex(ceed_ser, ceed_ser_len);
-    printf("\n");
+    printf("Apercu              : "); print_hex(ceed_ser, ceed_ser_len); printf("\n");
 
-    /* Dechiffrement RSA */
+    /* Déchiffrement RSA */
     uint8_t rsa_pt[256]; size_t rsa_pt_len = 0;
     t0 = now_us();
     if (rsa_decrypt(rsa, rsa_ct, rsa_ct_len, rsa_pt, sizeof(rsa_pt), &rsa_pt_len) != 0) {
@@ -154,7 +146,7 @@ static void test_plain_encryption(EVP_PKEY *rsa, const uint8_t *msg, size_t msg_
     double rsa_dec_ms = (double)(t1 - t0) / 1000.0;
     rsa_pt[rsa_pt_len] = '\0';
 
-    /* Dechiffrement CEED (une seule fois) */
+    /* Déchiffrement CEED (destructif) */
     uint8_t ceed_pt[256];
     t0 = now_us();
     ssize_t ceed_pt_len = ceed_decrypt(ceed_st, ckey, sizeof(ckey),
@@ -165,10 +157,6 @@ static void test_plain_encryption(EVP_PKEY *rsa, const uint8_t *msg, size_t msg_
     printf("\n--- Dechiffrement ---\n");
     printf("RSA  : %.3f ms -> \"%s\"\n", rsa_dec_ms, rsa_pt);
     printf("CEED : %.3f ms -> \"%.*s\"\n", ceed_dec_ms, (int)ceed_pt_len, ceed_pt);
-
-    printf("\nComparaison :\n");
-    printf("  - RSA  : ciphertext stockable, lisible N fois, taille fixe %zu o\n", rsa_ct_len);
-    printf("  - CEED : etat detruit apres lecture, taille %zu o (dynamique)\n", ceed_ser_len);
 
     free(rsa_ct);
     free(ceed_ser);
@@ -183,10 +171,8 @@ static void test_double_read(EVP_PKEY *rsa, const uint8_t *msg, size_t msg_len) 
     printf("TEST 2 - Double lecture du meme ciphertext / etat\n");
     printf("==============================================================\n");
 
-    /* --- RSA --- */
     uint8_t *rsa_ct = NULL; size_t rsa_ct_len = 0;
     rsa_encrypt(rsa, msg, msg_len, &rsa_ct, &rsa_ct_len);
-
     uint8_t out1[256], out2[256]; size_t l1 = 0, l2 = 0;
     rsa_decrypt(rsa, rsa_ct, rsa_ct_len, out1, sizeof(out1), &l1);
     rsa_decrypt(rsa, rsa_ct, rsa_ct_len, out2, sizeof(out2), &l2);
@@ -195,31 +181,31 @@ static void test_double_read(EVP_PKEY *rsa, const uint8_t *msg, size_t msg_len) 
     printf("\nRSA :\n");
     printf("  Lecture 1 : \"%s\"\n", out1);
     printf("  Lecture 2 : \"%s\"\n", out2);
-    printf("  -> RESULTAT : lecture multiple POSSIBLE (pas de destruction)\n");
-
+    printf("  -> RESULTAT : lecture multiple POSSIBLE\n");
     free(rsa_ct);
 
-    /* --- CEED --- */
+    /* CEED */
     ceed_state_t *ceed_st = NULL;
     const uint8_t ckey[] = "CleSessionUltraSecrete2026Quantique!";
     ceed_encrypt(msg, msg_len, ckey, sizeof(ckey), &ceed_st);
 
-    uint8_t co1[256], co2[256];
-    ssize_t r1 = ceed_decrypt(ceed_st, ckey, sizeof(ckey), co1, sizeof(co1));
-    ssize_t r2 = ceed_decrypt(ceed_st, ckey, sizeof(ckey), co2, sizeof(co2));
+    uint8_t co1[256] = {0}, co2[256] = {0};
+    ssize_t r1 = ceed_decrypt(ceed_st, ckey, sizeof(ckey), co1, sizeof(co1) - 1);
+    ssize_t r2 = ceed_decrypt(ceed_st, ckey, sizeof(ckey), co2, sizeof(co2) - 1);
+    if (r1 >= 0) co1[r1] = '\0';
+    if (r2 >= 0) co2[r2] = '\0';
 
     printf("\nCEED :\n");
     printf("  Lecture 1 : %s (%zd octets)\n",
-           (r1 > 0) ? (char *)co1 : "ECHEC", r1);
+           (r1 >= 0) ? (char *)co1 : "ECHEC", r1);
     printf("  Lecture 2 : %s (%zd octets)\n",
-           (r2 > 0) ? (char *)co2 : "ECHEC", r2);
-    printf("  -> RESULTAT : lecture unique, etat detruit apres premiere lecture\n");
-
+           (r2 >= 0) ? (char *)co2 : "ECHEC", r2);
+    printf("  -> RESULTAT : lecture unique, etat detruit\n");
     ceed_cleanup_state(&ceed_st);
 }
 
 /* ------------------------------------------------------------------------
-   TEST 3 : Mauvaise cle (attaquant)
+   TEST 3 : Mauvaise clé (attaquant)
    ------------------------------------------------------------------------ */
 static void test_wrong_key(const uint8_t *msg, size_t msg_len) {
     printf("\n==============================================================\n");
@@ -227,26 +213,23 @@ static void test_wrong_key(const uint8_t *msg, size_t msg_len) {
     printf("==============================================================\n");
 
     printf("\nRSA :\n");
-    printf("  L'attaquant genere sa propre paire de clefs.\n");
-    printf("  Il ne peut pas dechiffrer le message chiffre avec la cle publique d'autrui.\n");
-    printf("  Cependant, le ciphertext reste intact : la victime peut toujours le dechiffrer.\n");
+    printf("  L'attaquant ne peut pas dechiffrer sans la cle privee.\n");
+    printf("  Mais le ciphertext reste intact.\n");
 
-    /* --- CEED --- */
     ceed_state_t *ceed_st = NULL;
     const uint8_t ckey[] = "CleSessionUltraSecrete2026Quantique!";
     ceed_encrypt(msg, msg_len, ckey, sizeof(ckey), &ceed_st);
 
     uint8_t wrong_key[] = "MauvaiseCleAttaquant!!!!!!!!!!";
     uint8_t out[256];
-    ssize_t r = ceed_decrypt(ceed_st, wrong_key, sizeof(wrong_key), out, sizeof(out));
+    ssize_t r = ceed_decrypt(ceed_st, wrong_key, sizeof(wrong_key),
+                             out, sizeof(out));
 
     printf("\nCEED :\n");
-    printf("  L'attaquant essaie avec une cle fausse.\n");
-    printf("  Resultat dechiffrement : %s (%zd octets)\n",
+    printf("  Resultat dechiffrement : %s (%zd)\n",
            (r > 0) ? "SUCCES (anomalie)" : "ECHEC", r);
     printf("  Etat detruit : %s\n", ceed_st->collapsed ? "OUI" : "NON");
-    printf("  -> RESULTAT : toute tentative avec mauvaise cle detruit l'etat irreversiblement.\n");
-
+    printf("  -> RESULTAT : mauvaise cle detruit l'etat irreversiblement.\n");
     ceed_cleanup_state(&ceed_st);
 }
 
@@ -259,69 +242,64 @@ static void test_interception(const uint8_t *msg, size_t msg_len) {
     printf("==============================================================\n");
 
     printf("\nRSA :\n");
-    printf("  Eve intercepte le ciphertext sur le reseau.\n");
-    printf("  Elle en garde une copie, envoie l'original a Bob.\n");
-    printf("  Bob dechiffre normalement. Eve peut aussi dechiffrer sa copie plus tard.\n");
-    printf("  -> COPIE INDETECTABLE, lecture non destructive.\n");
+    printf("  Eve copie le ciphertext. Bob dechiffre. Copie indetectable.\n");
 
-    /* --- CEED --- */
     ceed_state_t *alice_st = NULL;
     const uint8_t ckey[] = "CleSessionUltraSecrete2026Quantique!";
     ceed_encrypt(msg, msg_len, ckey, sizeof(ckey), &alice_st);
 
-    /* Empreinte avant interception */
-    uint8_t fp_before[32];
-    ceed_fingerprint(alice_st, fp_before);
-
-    /* Eve copie l'etat */
+    /* Eve copie l'état */
     uint8_t *ser = NULL; size_t ser_len = 0;
     ceed_serialize(alice_st, &ser, &ser_len);
-
     ceed_state_t *eve_st = NULL;
     ceed_deserialize(&eve_st, ser, ser_len);
     free(ser);
 
-    uint8_t eve_out[256];
-    ssize_t eve_r = ceed_decrypt(eve_st, ckey, sizeof(ckey), eve_out, sizeof(eve_out));
+    /* Eve doit connaître la clé (non présente dans la sérialisation) */
+    ceed_state_set_key(eve_st, ckey, sizeof(ckey));
 
-    /* Alice envoie son etat a Bob (encore intact car on n'a pas dechiffre alice_st) */
+    uint8_t eve_out[256];
+    ssize_t eve_r = ceed_decrypt(eve_st, ckey, sizeof(ckey),
+                                 eve_out, sizeof(eve_out));
+
+    /* Bob reçoit l'état original d'Alice */
     uint8_t *ser2 = NULL; size_t ser2_len = 0;
     ceed_serialize(alice_st, &ser2, &ser2_len);
     ceed_state_t *bob_st = NULL;
     ceed_deserialize(&bob_st, ser2, ser2_len);
     free(ser2);
+    ceed_state_set_key(bob_st, ckey, sizeof(ckey));
 
     uint8_t bob_out[256];
-    ssize_t bob_r = ceed_decrypt(bob_st, ckey, sizeof(ckey), bob_out, sizeof(bob_out));
+    ssize_t bob_r = ceed_decrypt(bob_st, ckey, sizeof(ckey),
+                                 bob_out, sizeof(bob_out));
 
     printf("\nCEED :\n");
-    printf("  Eve intercepte l'etat quantique simule.\n");
-    printf("  Lecture par Eve : %s (%zd octets)\n",
-           (eve_r > 0) ? "SUCCES (cle connue)" : "ECHEC", eve_r);
-    printf("  Etat d'Eve detruit : %s\n", eve_st->collapsed ? "OUI" : "NON");
-    printf("  Bob dechiffre l'etat original : \"%.*s\" (%zd octets)\n",
-           (int)bob_r, bob_out, bob_r);
-    printf("  Etat de Bob detruit : %s\n", bob_st->collapsed ? "OUI" : "NON");
-    printf("  -> RESULTAT : lecture = destruction. Chaque destinataire consomme l'etat.\n");
+    printf("  Eve (avec cle connue) : %s (%zd octets)\n",
+           (eve_r > 0) ? "SUCCES" : "ECHEC", eve_r);
+    printf("  Etat Eve detruit : %s\n", eve_st->collapsed ? "OUI" : "NON");
+    printf("  Bob : \"%.*s\" (%zd octets)\n", (int)bob_r, bob_out, bob_r);
+    printf("  Etat Bob detruit : %s\n", bob_st->collapsed ? "OUI" : "NON");
+    printf("  -> Chaque instance est detruite apres sa premiere lecture.\n");
+    printf("  -> La cle n'est pas incluse dans la serialisation ; sans la cle,\n");
+    printf("     l'interception de l'etat serialise ne permet pas le dechiffrement.\n");
+    printf("  -> Limite : la copie d'un buffer avant lecture reste possible au niveau OS.\n");
 
     ceed_cleanup_state(&alice_st);
     ceed_cleanup_state(&eve_st);
     ceed_cleanup_state(&bob_st);
 }
 
-/* ------------------------------------------------------------------------
-   MAIN
-   ------------------------------------------------------------------------ */
+/* ======================================================================== */
 int main(void) {
     const uint8_t msg[] = "OPERATION_BURN_AFTER_READING_42";
     size_t msg_len = strlen((const char *)msg);
 
     printf("==============================================================\n");
-    printf("  CONFRONTATION DIRECTE : RSA vs CEED\n");
+    printf("  CONFRONTATION DIRECTE : RSA vs CEED v2\n");
+    printf("  Chiffrement AEAD : ChaCha20-Poly1305\n");
     printf("  Message : \"%s\" (%zu octets)\n", msg, msg_len);
     printf("==============================================================\n");
-
-    ERR_load_crypto_strings();
 
     printf("\n[+] Generation de la paire de clefs RSA 2048 bits...\n");
     EVP_PKEY *rsa = generate_rsa_keypair(2048);
@@ -335,18 +313,19 @@ int main(void) {
     EVP_PKEY_free(rsa);
 
     printf("\n==============================================================\n");
-    printf("  TABLEAU COMPARATIF FINAL\n");
+    printf("  TABLEAU COMPARATIF FINAL (CEED v2)\n");
     printf("==============================================================\n");
-    printf("| Critere                  | RSA 2048           | CEED             |\n");
-    printf("|--------------------------|--------------------|------------------|\n");
-    printf("| Lecture multiple         | OUI                | NON (1 fois)     |\n");
-    printf("| Destruction apres lecture| NON                | OUI              |\n");
-    printf("| Mauvaise cle               | Echec (etat intact)| Echec (etat detruit)|\n");
-    printf("| Copie indétectable       | OUI                | NON (empreinte)  |\n");
-    printf("| Taille ciphertext        | 256 octets (fixe)  | Dynamique        |\n");
-    printf("| Dependence               | Math (nb premiers) | Interference dir.|\n");
-    printf("| Ordinateur quantique     | NON                | NON              |\n");
-    printf("| Reproduit attaque quantique | NON             | OUI              |\n");
+    printf("| Critere                    | RSA 2048            | CEED v2          |\n");
+    printf("|----------------------------|---------------------|------------------|\n");
+    printf("| Chiffrement                | RSA-OAEP            | ChaCha20-Poly1305|\n");
+    printf("| Lecture multiple           | OUI                 | NON (1 fois)     |\n");
+    printf("| Destruction apres lecture  | NON                 | OUI              |\n");
+    printf("| Mauvaise cle               | Echec (etat intact) | Echec + destroy  |\n");
+    printf("| Cle dans les donnees       | Non (cle publique)  | NON              |\n");
+    printf("| Authentification           | Non (RSA seul)      | OUI (Poly1305)   |\n");
+    printf("| Copie avant lecture        | Possible            | Possible (niveau OS)|\n");
+    printf("| Relecture meme instance    | OUI                 | NON (detruit)       |\n");
+    printf("| Integration d'integrite    | Non (RSA seul)      | Poly1305 + SHA-256  |\n");
     printf("==============================================================\n");
 
     return 0;

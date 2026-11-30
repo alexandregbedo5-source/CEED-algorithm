@@ -3,39 +3,143 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <limits.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+
+/* ===== Fonctions utilitaires ===== */
+
+static void write_u64_be(uint8_t out[8], uint64_t v) {
+    for (int i = 0; i < 8; i++)
+        out[i] = (uint8_t)((v >> (56 - i * 8)) & 0xFF);
+}
 
 uint64_t hash_to_u64(const uint8_t *data, size_t len) {
     uint8_t digest[32];
     ceed_sha256(data, len, digest);
     uint64_t v = 0;
-    for (int i = 0; i < 8 && i < 32; i++)
+    for (int i = 0; i < 8; i++)
         v = (v << 8) | digest[i];
     return v;
 }
 
-static void compute_amplitude(ceed_state_t *st, size_t i, double *re, double *im) {
-    uint8_t seed[64];
-    size_t klen = st->key_len < 32 ? st->key_len : 32;
-    memcpy(seed, st->key, klen);
-    for (int b = 0; b < 8; b++)
-        seed[klen + b] = (uint8_t)((i >> (56 - b * 8)) & 0xFF);
-    size_t seed_len = klen + 8;
+/* ===== HKDF-SHA256 (RFC 5869) ===== */
 
-    uint8_t digest[32];
-    ceed_sha256(seed, seed_len, digest);
+int ceed_hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
+                     const uint8_t *salt, size_t salt_len,
+                     const uint8_t *info, size_t info_len,
+                     uint8_t *out, size_t out_len) {
+    if (!ikm || ikm_len == 0 || !out || out_len == 0 || out_len > 255u * 32u)
+        return -1;
+    if (salt_len > 0 && !salt) return -1;
+    if (info_len > 0 && !info) return -1;
+    if (salt_len > (size_t)INT_MAX) return -1;
 
-    uint64_t r1 = 0, r2 = 0;
-    for (int b = 0; b < 8; b++) {
-        r1 = (r1 << 8) | digest[b];
-        r2 = (r2 << 8) | digest[16 + b];
+    static const uint8_t default_salt[32] = {0};
+    const uint8_t *s = (salt && salt_len > 0) ? salt : default_salt;
+    size_t s_len     = (salt && salt_len > 0) ? salt_len : 32;
+
+    uint8_t prk[32];
+    unsigned int prk_len = 0;
+    if (!HMAC(EVP_sha256(), s, (int)s_len, ikm, ikm_len, prk, &prk_len) ||
+        prk_len != 32) {
+        explicit_bzero(prk, sizeof(prk));
+        return -1;
     }
-    double phase1 = (double)r1 / 18446744073709551615.0 * 2.0 * 3.14159265358979323846;
-    double phase2 = (double)r2 / 18446744073709551615.0 * 2.0 * 3.14159265358979323846;
-    *re = cos(phase1);
-    *im = sin(phase2);
+
+    uint8_t prev[32];
+    size_t prev_len = 0;
+    uint8_t counter = 1;
+    size_t produced = 0;
+
+    while (produced < out_len) {
+        if (info_len > SIZE_MAX - prev_len - 1) {
+            explicit_bzero(prk, sizeof(prk));
+            explicit_bzero(prev, sizeof(prev));
+            return -1;
+        }
+        size_t msg_len = prev_len + info_len + 1;
+        uint8_t *msg = malloc(msg_len);
+        if (!msg) {
+            explicit_bzero(prk, sizeof(prk));
+            explicit_bzero(prev, sizeof(prev));
+            return -1;
+        }
+
+        size_t off = 0;
+        if (prev_len > 0) { memcpy(msg, prev, prev_len); off += prev_len; }
+        if (info_len > 0) { memcpy(msg + off, info, info_len); off += info_len; }
+        msg[off] = counter;
+
+        uint8_t t[32];
+        unsigned int t_len = 0;
+        if (!HMAC(EVP_sha256(), prk, 32, msg, msg_len, t, &t_len) ||
+            t_len != 32) {
+            explicit_bzero(msg, msg_len);
+            free(msg);
+            explicit_bzero(prk, sizeof(prk));
+            explicit_bzero(prev, sizeof(prev));
+            return -1;
+        }
+        explicit_bzero(msg, msg_len);
+        free(msg);
+
+        size_t to_copy = (out_len - produced < 32) ? (out_len - produced) : 32;
+        memcpy(out + produced, t, to_copy);
+        memcpy(prev, t, 32);
+        explicit_bzero(t, sizeof(t));
+        prev_len = 32;
+        produced += to_copy;
+        counter++;
+    }
+
+    explicit_bzero(prk, sizeof(prk));
+    explicit_bzero(prev, sizeof(prev));
+    return 0;
 }
 
-static void normalize(ceed_state_t *st) {
+int ceed_derive_subkeys(const uint8_t *key, size_t key_len,
+                        uint8_t state_key[32], uint8_t aead_key[32]) {
+    static const uint8_t info[] = "CEED-subkeys-v2";
+    uint8_t okm[64];
+    if (ceed_hkdf_sha256(key, key_len, NULL, 0,
+                         info, sizeof(info) - 1, okm, sizeof(okm)) != 0) {
+        return -1;
+    }
+    if (state_key) memcpy(state_key, okm, 32);
+    if (aead_key)  memcpy(aead_key, okm + 32, 32);
+    explicit_bzero(okm, sizeof(okm));
+    return 0;
+}
+
+void ceed_build_aad(size_t n, size_t payload_len, uint8_t aad_out[17]) {
+    aad_out[0] = CEED_FORMAT_VERSION;
+    write_u64_be(aad_out + 1, (uint64_t)n);
+    write_u64_be(aad_out + 9, (uint64_t)payload_len);
+}
+
+/* ===== Amplitudes ===== */
+
+static void compute_amplitude(const uint8_t state_key[32], size_t i,
+                              double *re, double *im) {
+    uint8_t seed[40];
+    memcpy(seed, state_key, 32);
+    write_u64_be(seed + 32, (uint64_t)i);
+
+    uint8_t digest[32];
+    ceed_sha256(seed, sizeof(seed), digest);
+    explicit_bzero(seed, sizeof(seed));
+
+    uint64_t r1 = 0;
+    for (int b = 0; b < 8; b++)
+        r1 = (r1 << 8) | digest[b];
+    double phase = (double)r1 / 18446744073709551615.0 * 2.0 * 3.14159265358979323846;
+    *re = cos(phase);
+    *im = sin(phase);
+}
+
+void ceed_normalize(ceed_state_t *st) {
     double norm = 0.0;
     for (size_t i = 0; i < st->n; i++)
         norm += st->re[i] * st->re[i] + st->im[i] * st->im[i];
@@ -49,25 +153,93 @@ static void normalize(ceed_state_t *st) {
     }
 }
 
-void generate_keystream(const uint8_t *key, size_t key_len,
-                        size_t length, uint8_t *out) {
-    uint8_t counter[8] = {0};
-    size_t produced = 0;
-    while (produced < length) {
-        uint8_t seed[64];
-        size_t klen = key_len < 32 ? key_len : 32;
-        memcpy(seed, key, klen);
-        memcpy(seed + klen, counter, 8);
-        uint8_t digest[32];
-        ceed_sha256(seed, klen + 8, digest);
-        size_t to_copy = (length - produced < 32) ? (length - produced) : 32;
-        memcpy(out + produced, digest, to_copy);
-        produced += to_copy;
-        for (int i = 7; i >= 0; i--) {
-            if (++counter[i]) break;
-        }
-    }
+/* ===== ChaCha20-Poly1305 AEAD (via OpenSSL EVP) ===== */
+
+int ceed_aead_encrypt(const uint8_t key[32],
+                      const uint8_t *aad, size_t aad_len,
+                      const uint8_t *plaintext, size_t pt_len,
+                      uint8_t *ciphertext,
+                      uint8_t nonce[CEED_NONCE_SIZE],
+                      uint8_t tag[CEED_TAG_SIZE]) {
+    if (!key || !nonce || !tag) return -1;
+    if (pt_len > (size_t)INT_MAX || aad_len > (size_t)INT_MAX) return -1;
+    if (pt_len > 0 && (!plaintext || !ciphertext)) return -1;
+    if (aad_len > 0 && !aad) return -1;
+
+    if (RAND_bytes(nonce, CEED_NONCE_SIZE) != 1) return -1;
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return -1;
+
+    int len = 0, final_len = 0;
+    if (EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, NULL, NULL) != 1)
+        goto fail;
+    if (EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce) != 1)
+        goto fail;
+    if (aad_len > 0 &&
+        EVP_EncryptUpdate(ctx, NULL, &len, aad, (int)aad_len) != 1)
+        goto fail;
+    if (pt_len > 0 &&
+        EVP_EncryptUpdate(ctx, ciphertext, &len, plaintext, (int)pt_len) != 1)
+        goto fail;
+    if (EVP_EncryptFinal_ex(ctx,
+                            (pt_len > 0) ? (ciphertext + len) : NULL,
+                            &final_len) != 1)
+        goto fail;
+    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, CEED_TAG_SIZE, tag) != 1)
+        goto fail;
+
+    EVP_CIPHER_CTX_free(ctx);
+    return 0;
+
+fail:
+    EVP_CIPHER_CTX_free(ctx);
+    return -1;
 }
+
+int ceed_aead_decrypt(const uint8_t key[32],
+                      const uint8_t *aad, size_t aad_len,
+                      const uint8_t *ciphertext, size_t ct_len,
+                      const uint8_t nonce[CEED_NONCE_SIZE],
+                      const uint8_t tag[CEED_TAG_SIZE],
+                      uint8_t *plaintext) {
+    if (!key || !nonce || !tag) return -1;
+    if (ct_len > (size_t)INT_MAX || aad_len > (size_t)INT_MAX) return -1;
+    if (ct_len > 0 && (!ciphertext || !plaintext)) return -1;
+    if (aad_len > 0 && !aad) return -1;
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return -1;
+
+    int len = 0, final_len = 0;
+    if (EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, NULL, NULL) != 1)
+        goto fail;
+    if (EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce) != 1)
+        goto fail;
+    if (aad_len > 0 &&
+        EVP_DecryptUpdate(ctx, NULL, &len, aad, (int)aad_len) != 1)
+        goto fail;
+    if (ct_len > 0 &&
+        EVP_DecryptUpdate(ctx, plaintext, &len, ciphertext, (int)ct_len) != 1)
+        goto fail;
+    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, CEED_TAG_SIZE,
+                            (void *)tag) != 1)
+        goto fail;
+    if (EVP_DecryptFinal_ex(ctx,
+                            (ct_len > 0) ? (plaintext + len) : NULL,
+                            &final_len) != 1)
+        goto fail;
+
+    EVP_CIPHER_CTX_free(ctx);
+    return 0;
+
+fail:
+    if (ct_len > 0 && plaintext) explicit_bzero(plaintext, ct_len);
+    EVP_CIPHER_CTX_free(ctx);
+    return -1;
+}
+
+/* ===== Création et gestion de l'état ===== */
 
 int ceed_state_create(ceed_state_t **st, const uint8_t *key, size_t key_len) {
     if (!st || !key || key_len == 0) return -1;
@@ -85,90 +257,207 @@ int ceed_state_create(ceed_state_t **st, const uint8_t *key, size_t key_len) {
     s->key_len = key_len;
     s->collapsed = false;
 
-    for (size_t i = 0; i < s->n; i++) {
-        compute_amplitude(s, i, &s->re[i], &s->im[i]);
+    uint8_t state_key[32];
+    if (ceed_derive_subkeys(key, key_len, state_key, NULL) != 0) {
+        ceed_state_destroy(s);
+        return -1;
     }
-    normalize(s);
+
+    for (size_t i = 0; i < s->n; i++)
+        compute_amplitude(state_key, i, &s->re[i], &s->im[i]);
+    ceed_normalize(s);
+
+    explicit_bzero(state_key, sizeof(state_key));
     *st = s;
     return 0;
 }
 
+int ceed_state_set_key(ceed_state_t *st, const uint8_t *key, size_t key_len) {
+    if (!st || !key || key_len == 0) return -1;
+    if (st->key) {
+        explicit_bzero(st->key, st->key_len);
+        free(st->key);
+    }
+    st->key = malloc(key_len);
+    if (!st->key) { st->key_len = 0; return -1; }
+    memcpy(st->key, key, key_len);
+    st->key_len = key_len;
+    return 0;
+}
+
+/* ===== Encodage ===== */
+
 int ceed_encode(ceed_state_t *st, const uint8_t *msg, size_t msg_len) {
-    if (!st || st->collapsed) return -1;
+    if (!st || st->collapsed || !st->key || st->key_len == 0) return -1;
+    if (msg_len > CEED_MAX_PAYLOAD_SIZE) return -1;
     if (msg_len > 0 && !msg) return -1;
+    if (st->payload != NULL || st->boosted_indices != NULL) return -1;
 
-    uint8_t *keystream = malloc(msg_len);
-    if (!keystream) return -1;
-    generate_keystream(st->key, st->key_len, msg_len, keystream);
+    uint8_t state_key[32], aead_key[32];
+    if (ceed_derive_subkeys(st->key, st->key_len, state_key, aead_key) != 0)
+        return -1;
 
-    st->payload = malloc(msg_len);
-    st->boosted_indices = malloc(msg_len * sizeof(size_t));
+    size_t boost_n = (msg_len < CEED_MAX_BOOSTED) ? msg_len : CEED_MAX_BOOSTED;
+
+    st->payload = malloc(msg_len > 0 ? msg_len : 1);
+    st->boosted_indices = malloc((boost_n > 0 ? boost_n : 1) * sizeof(size_t));
     if (!st->payload || !st->boosted_indices) {
-        free(keystream); free(st->payload); free(st->boosted_indices);
+        free(st->payload); free(st->boosted_indices);
+        st->payload = NULL; st->boosted_indices = NULL;
+        explicit_bzero(state_key, sizeof(state_key));
+        explicit_bzero(aead_key, sizeof(aead_key));
         return -1;
     }
     st->payload_len = msg_len;
-    st->boosted_count = msg_len;
+    st->boosted_count = boost_n;
 
-    for (size_t k = 0; k < msg_len; k++) {
-        st->payload[k] = msg[k] ^ keystream[k];
+    uint8_t aad[17];
+    ceed_build_aad(st->n, msg_len, aad);
 
-        uint8_t seed[64];
-        size_t klen = st->key_len < 32 ? st->key_len : 32;
-        memcpy(seed, st->key, klen);
-        seed[klen] = (uint8_t)(k & 0xFF);
-        seed[klen + 1] = st->payload[k];
-        size_t idx = (size_t)(hash_to_u64(seed, klen + 2) % st->n);
-        st->boosted_indices[k] = idx;
-
-        double boost = 6.0;
-        st->re[idx] *= boost;
-        st->im[idx] *= boost;
+    /* Chiffrement authentifié ChaCha20-Poly1305 */
+    if (ceed_aead_encrypt(aead_key, aad, sizeof(aad),
+                          msg, msg_len, st->payload, st->nonce, st->tag) != 0) {
+        explicit_bzero(st->payload, msg_len);
+        free(st->payload); free(st->boosted_indices);
+        st->payload = NULL; st->boosted_indices = NULL;
+        st->payload_len = 0; st->boosted_count = 0;
+        explicit_bzero(state_key, sizeof(state_key));
+        explicit_bzero(aead_key, sizeof(aead_key));
+        return -1;
     }
-    free(keystream);
-    normalize(st);
+    explicit_bzero(aead_key, sizeof(aead_key));
+
+    /* Interférence dirigée : amplifier boost_n indices distincts dérivés
+       de state_key et du ciphertext complet */
+    if (boost_n > 0) {
+        uint8_t payload_hash[32];
+        ceed_sha256(st->payload, msg_len, payload_hash);
+        uint8_t seen[CEED_STATE_DIM] = {0};
+
+        for (size_t k = 0; k < boost_n; k++) {
+            uint8_t seed[72]; /* 32 (state_key) + 32 (payload_hash) + 8 (k) */
+            memcpy(seed, state_key, 32);
+            memcpy(seed + 32, payload_hash, 32);
+            write_u64_be(seed + 64, (uint64_t)k);
+            size_t idx = (size_t)(hash_to_u64(seed, sizeof(seed)) % st->n);
+            while (seen[idx])
+                idx = (idx + 1) % st->n;
+            seen[idx] = 1;
+            st->boosted_indices[k] = idx;
+
+            st->re[idx] *= 6.0;
+            st->im[idx] *= 6.0;
+        }
+        explicit_bzero(payload_hash, sizeof(payload_hash));
+    }
+    explicit_bzero(state_key, sizeof(state_key));
+    ceed_normalize(st);
 
     return ceed_fingerprint(st, st->fingerprint);
 }
 
-int ceed_fingerprint(const ceed_state_t *st, uint8_t out[32]) {
-    if (!st || !out) return -1;
-    size_t buf_len = st->n * sizeof(double) * 2 + st->key_len + st->payload_len + 32;
+/* ===== Empreinte d'interférence ===== */
+
+int ceed_fingerprint(const ceed_state_t *st, uint8_t out[CEED_FP_SIZE]) {
+    if (!st || !out || !st->re || !st->im) return -1;
+
+    /* Normalise en représentation big-endian fixe (indépendant de la clé). */
+    size_t amp_bytes = st->n * 8 * 2;
+    size_t extra_bytes = CEED_NONCE_SIZE + CEED_TAG_SIZE + st->payload_len;
+    if (st->is_multi && st->recipients) {
+        for (size_t i = 0; i < st->recipient_count; i++) {
+            extra_bytes += 32 + CEED_NONCE_SIZE + CEED_TAG_SIZE + 1
+                         + st->recipients[i].payload_len;
+        }
+    }
+    size_t buf_len = amp_bytes + extra_bytes + 8;
     uint8_t *buf = malloc(buf_len);
     if (!buf) return -1;
+
     size_t off = 0;
-    memcpy(buf + off, st->re, st->n * sizeof(double)); off += st->n * sizeof(double);
-    memcpy(buf + off, st->im, st->n * sizeof(double)); off += st->n * sizeof(double);
-    memcpy(buf + off, st->key, st->key_len); off += st->key_len;
-    if (st->payload && st->payload_len > 0) {
-        memcpy(buf + off, st->payload, st->payload_len); off += st->payload_len;
+    write_u64_be(buf + off, (uint64_t)st->n); off += 8;
+    for (size_t i = 0; i < st->n; i++) {
+        uint64_t bits;
+        memcpy(&bits, &st->re[i], sizeof(bits));
+        write_u64_be(buf + off, bits);
+        off += 8;
     }
-    ceed_sha256(buf, buf_len, out);
+    for (size_t i = 0; i < st->n; i++) {
+        uint64_t bits;
+        memcpy(&bits, &st->im[i], sizeof(bits));
+        write_u64_be(buf + off, bits);
+        off += 8;
+    }
+
+    if (st->is_multi && st->recipients) {
+        for (size_t i = 0; i < st->recipient_count; i++) {
+            const ceed_recipient_t *rcpt = &st->recipients[i];
+            memcpy(buf + off, rcpt->key_id, 32); off += 32;
+            buf[off++] = rcpt->read ? 1 : 0;
+            memcpy(buf + off, rcpt->nonce, CEED_NONCE_SIZE); off += CEED_NONCE_SIZE;
+            memcpy(buf + off, rcpt->tag, CEED_TAG_SIZE); off += CEED_TAG_SIZE;
+            if (rcpt->payload && rcpt->payload_len > 0) {
+                memcpy(buf + off, rcpt->payload, rcpt->payload_len);
+                off += rcpt->payload_len;
+            }
+        }
+    } else {
+        if (st->payload && st->payload_len > 0) {
+            memcpy(buf + off, st->payload, st->payload_len);
+            off += st->payload_len;
+        }
+        memcpy(buf + off, st->nonce, CEED_NONCE_SIZE); off += CEED_NONCE_SIZE;
+        memcpy(buf + off, st->tag, CEED_TAG_SIZE); off += CEED_TAG_SIZE;
+    }
+
+    ceed_sha256(buf, off, out);
+    explicit_bzero(buf, off);
     free(buf);
     return 0;
 }
 
-void ceed_state_destroy(ceed_state_t *st) {
+/* ===== Destruction sécurisée ===== */
+
+void ceed_wipe_state_buffers(ceed_state_t *st) {
     if (!st) return;
+    st->collapsed = true;
     if (st->re) explicit_bzero(st->re, st->n * sizeof(double));
     if (st->im) explicit_bzero(st->im, st->n * sizeof(double));
     if (st->key) explicit_bzero(st->key, st->key_len);
     if (st->payload) explicit_bzero(st->payload, st->payload_len);
-    if (st->boosted_indices) explicit_bzero(st->boosted_indices, st->boosted_count * sizeof(size_t));
-    /* Libération des destinataires (mode multi) */
-    if (st->recipients) {
-        for (size_t i = 0; i < st->recipient_count; i++) {
-            if (st->recipients[i].payload)
-                explicit_bzero(st->recipients[i].payload, st->recipients[i].payload_len);
-            free(st->recipients[i].payload);
-            free(st->recipients[i].boosted_indices);
-        }
-        free(st->recipients);
-    }
+    if (st->boosted_indices)
+        explicit_bzero(st->boosted_indices, st->boosted_count * sizeof(size_t));
+    explicit_bzero(st->nonce, CEED_NONCE_SIZE);
+    explicit_bzero(st->tag, CEED_TAG_SIZE);
+    explicit_bzero(st->fingerprint, CEED_FP_SIZE);
+}
+
+void ceed_state_destroy(ceed_state_t *st) {
+    if (!st) return;
+    ceed_wipe_state_buffers(st);
     free(st->re);
     free(st->im);
     free(st->key);
     free(st->payload);
     free(st->boosted_indices);
+    if (st->recipients) {
+        for (size_t i = 0; i < st->recipient_count; i++) {
+            if (st->recipients[i].payload) {
+                explicit_bzero(st->recipients[i].payload,
+                               st->recipients[i].payload_len);
+                free(st->recipients[i].payload);
+            }
+            if (st->recipients[i].boosted_indices) {
+                explicit_bzero(st->recipients[i].boosted_indices,
+                               st->recipients[i].boosted_count * sizeof(size_t));
+                free(st->recipients[i].boosted_indices);
+            }
+            explicit_bzero(st->recipients[i].key_id, 32);
+            explicit_bzero(st->recipients[i].nonce, CEED_NONCE_SIZE);
+            explicit_bzero(st->recipients[i].tag, CEED_TAG_SIZE);
+        }
+        free(st->recipients);
+    }
+    explicit_bzero(st, sizeof(*st));
     free(st);
 }

@@ -1,0 +1,29 @@
+name: CEED CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev
+
+      - name: Build and run tests (standard)
+        run: make clean test
+
+      - name: Build and run tests (ASan + UBSan)
+        run: make SANITIZE="-fsanitize=address,undefined -fno-omit-frame-pointer" clean test
+
+      - name: Run RSA vs CEED comparison smoke test
+        run: ./compare_rsa_ceed

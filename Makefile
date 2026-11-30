@@ -1,29 +1,47 @@
-CC      = cc
-CFLAGS  = -O2 -Wall -Wextra -std=c11 -D_GNU_SOURCE
-LDFLAGS = -lm
-OPENSSL = -lssl -lcrypto
+# Sanitizers :
+#   make SANITIZE="-fsanitize=address,undefined -fno-omit-frame-pointer" clean test
+#   make test-ubsan   (UBSan mode trap, sans libubsan requis)
 
-LIB_OBJS = sha256.o ceed_core.o ceed_io.o ceed_measure.o
-NET_OBJS = ceed_kex.o ceed_net.o
+SANITIZE ?=
+CC       = cc
+CFLAGS   = -O2 -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE $(SANITIZE)
+LDFLAGS  = -lm $(SANITIZE)
+OPENSSL  = -lssl -lcrypto
 
-all: test_ceed compare_rsa_ceed ceed_server ceed_client
+LIB_OBJS   = sha256.o ceed_core.o ceed_io.o ceed_measure.o
+MULTI_OBJS = ceed_multi.o
+DISK_OBJS  = ceed_disk.o
+NET_OBJS   = ceed_kex.o ceed_net.o
+X25519_OBJ = x25519_pure.o
 
-test_ceed: $(LIB_OBJS) test_ceed.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+all: test_ceed compare_rsa_ceed ceed_server ceed_client debug
 
-compare_rsa_ceed: $(LIB_OBJS) compare_rsa_ceed.c
-	$(CC) $(CFLAGS) -o $@ compare_rsa_ceed.c $(LIB_OBJS) $(OPENSSL) $(LDFLAGS)
+test_ceed: $(LIB_OBJS) $(MULTI_OBJS) $(DISK_OBJS) $(NET_OBJS) $(X25519_OBJ) test_ceed.o
+	$(CC) $(CFLAGS) -o $@ $^ $(OPENSSL) $(LDFLAGS)
+
+compare_rsa_ceed: $(LIB_OBJS) compare_rsa_ceed.o
+	$(CC) $(CFLAGS) -o $@ $^ $(OPENSSL) $(LDFLAGS)
 
 ceed_server: $(LIB_OBJS) $(NET_OBJS) ceed_server.o
-	$(CC) $(CFLAGS) -o $@ ceed_server.o $(LIB_OBJS) $(NET_OBJS) $(OPENSSL) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $^ $(OPENSSL) $(LDFLAGS)
 
 ceed_client: $(LIB_OBJS) $(NET_OBJS) ceed_client.o
-	$(CC) $(CFLAGS) -o $@ ceed_client.o $(LIB_OBJS) $(NET_OBJS) $(OPENSSL) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $^ $(OPENSSL) $(LDFLAGS)
 
-%.o: %.c ceed.h ceed_net.h
+debug: $(LIB_OBJS) debug.o
+	$(CC) $(CFLAGS) -o $@ $^ $(OPENSSL) $(LDFLAGS)
+
+%.o: %.c ceed.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-clean:
-	rm -f *.o test_ceed compare_rsa_ceed ceed_server ceed_client
+test: all
+	./test_ceed
+	bash tests/e2e_net_test.sh
 
-.PHONY: all clean
+test-ubsan:
+	$(MAKE) SANITIZE="-fsanitize=undefined -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer" clean test
+
+clean:
+	rm -f *.o test_ceed compare_rsa_ceed ceed_server ceed_client debug
+
+.PHONY: all test test-ubsan clean
