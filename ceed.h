@@ -21,7 +21,7 @@
 /* Nombre maximum de destinataires pour le mode multi. */
 #define CEED_MAX_RECIPIENTS    16
 
-/* Taille de l'empreinte d'interférence (SHA-256). */
+/* Taille de l'empreinte d'interférence (SHA-256, non keyee). */
 #define CEED_FP_SIZE           32
 
 /* Taille du nonce ChaCha20-Poly1305. */
@@ -30,10 +30,13 @@
 /* Taille du tag d'authentification Poly1305. */
 #define CEED_TAG_SIZE          16
 
+/* Taille du MAC d'authentification des metadonnees (HMAC-SHA256). */
+#define CEED_MAC_SIZE          32
+
 /* En-tête binaire de sérialisation. */
 #define CEED_FORMAT_MAGIC      "CEED"
 #define CEED_FORMAT_MAGIC_LEN  4
-#define CEED_FORMAT_VERSION    2
+#define CEED_FORMAT_VERSION    3
 
 /* Taille maximale d'un payload clair (1 MiB) pour que l'état sérialisé
    (incluant boosted_indices et amplitudes) reste sous CEED_NET_MAX_MSG_SIZE. */
@@ -55,7 +58,8 @@ typedef struct {
     size_t key_len;
 
     bool collapsed;                       /* État détruit */
-    uint8_t fingerprint[CEED_FP_SIZE];    /* Empreinte d'interférence */
+    uint8_t fingerprint[CEED_FP_SIZE];    /* Empreinte d'interférence (SHA-256, non keyee) */
+    uint8_t mac[CEED_MAC_SIZE];           /* MAC des metadonnees (HMAC-SHA256, keyee) */
 
     /* Payload chiffré (ChaCha20-Poly1305) */
     uint8_t *payload;

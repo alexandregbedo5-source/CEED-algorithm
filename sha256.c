@@ -85,16 +85,35 @@ static void sha256_update(sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
 }
 
 static void sha256_final(sha256_ctx_t *ctx, uint8_t out[32]) {
-    uint64_t bits = ctx->bits;
-    size_t pad_len = (56 - (bits % 64)) % 64;
-    if (pad_len < 8) pad_len += 64;
+    uint64_t total_bits = ctx->bits;
+    size_t msg_len = (size_t)(total_bits >> 3);  /* longueur du message en octets */
+
+    /* 1. Calculer la longueur totale de padding (y compris 0x80).
+       Objectif : msg_len + pad_len + 8 ≡ 0 (mod 64). */
+    size_t pad_len = (56 - (msg_len % 64)) % 64;
+    if (pad_len < 8) pad_len += 64;  /* garder 8 octets pour la longueur */
+
+    /* 2. Construire le padding complet : 0x80 puis zéros. */
     uint8_t pad[128];
     memset(pad, 0, sizeof(pad));
     pad[0] = 0x80;
-    sha256_update(ctx, pad, pad_len);
+
+    /* 3. Ajouter le padding d'un coup (permet les transformations de blocs). */
+    size_t pad_offset = 0;
+    while (pad_offset < pad_len) {
+        size_t chunk = pad_len - pad_offset;
+        if (chunk > 64) chunk = 64;
+        sha256_update(ctx, pad + pad_offset, chunk);
+        pad_offset += chunk;
+    }
+
+    /* 4. Ajouter la longueur totale en bits sur 8 octets (big-endian). */
+    uint8_t len_bits[8];
     for (int i = 0; i < 8; i++)
-        pad[i] = (uint8_t)((bits >> (56 - i * 8)) & 0xFF);
-    sha256_update(ctx, pad, 8);
+        len_bits[i] = (uint8_t)((total_bits >> (56 - i * 8)) & 0xFF);
+    sha256_update(ctx, len_bits, 8);
+
+    /* 5. Produire le digest. */
     for (int i = 0; i < 8; i++) {
         out[i * 4] = (uint8_t)(ctx->h[i] >> 24);
         out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);

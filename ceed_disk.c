@@ -60,9 +60,14 @@ int ceed_disk_write(const ceed_state_t *st, const char *filename) {
 
     /* Nom de fichier temporaire unique pour éviter les conditions de course */
     char tmpname[PATH_MAX];
-    snprintf(tmpname, sizeof(tmpname), "%s.tmp.%ld", filename, (long)getpid());
+    snprintf(tmpname, sizeof(tmpname), "%s.tmp.XXXXXX", filename);
 
-    int fd = open(tmpname, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    int fd = mkstemp(tmpname);
+    if (fd < 0) {
+        explicit_bzero(ser, ser_len);
+        free(ser);
+        return -1;
+    }
     if (fd < 0) {
         explicit_bzero(ser, ser_len);
         free(ser);
@@ -131,7 +136,11 @@ ssize_t ceed_disk_read(const char *filename, const uint8_t *session_key,
     int des_rc = ceed_deserialize(&state, buf, file_size);
     explicit_bzero(buf, file_size);
     free(buf);
-    if (des_rc != 0) return -1;
+    if (des_rc != 0) {
+        /* Detruire le fichier sur echec pour empecher le brute-force. */
+        unlink(filename);
+        return -1;
+    }
 
     if (state->payload_len > 0 && (!out || out_max < state->payload_len)) {
         ceed_state_destroy(state);

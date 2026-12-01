@@ -1,4 +1,4 @@
-# Spécification du protocole et Modèle de menace — CEED v2
+# Spécification du protocole et Modèle de menace — CEED v3
 
 ## 1. Objectif et positionnement
 
@@ -6,25 +6,28 @@ CEED (*Chiffrement par État Éphémère et Destruction dirigée*) est un **prot
 
 1. Des primitives cryptographiques standards pour la confidentialité, l'authenticité et l'échange de clés (**ChaCha20-Poly1305**, **HKDF-SHA256**, **X25519**, **HMAC-SHA256**).
 2. Un mécanisme logiciel de **cycle de vie à usage unique** : la lecture (ou une tentative invalide) provoque l'effacement explicite des structures en mémoire (`explicit_bzero`) et la suppression du fichier disque (`unlink`).
-3. Une structure d'amplitudes simulées liée au texte chiffré par une empreinte **SHA-256** (`ceed_fingerprint`), permettant de détecter les altérations de l'objet d'état.
+3. Une structure d'amplitudes simulées liées au texte chiffré par une empreinte **SHA-256** (`ceed_fingerprint`), permettant de détecter les altérations de l'objet d'état.
+4. Un **MAC HMAC-SHA256** authentifiant les métadonnées sérialisées (indices boostés, amplitudes, état).
 
 > **Avertissement fondamental** : la destruction après lecture est une propriété **logicielle** de gestion du cycle de vie. Elle ne constitue ni une primitive physique quantique (théorème de non-clonage), ni une garantie matérielle face à un adversaire contrôlant la RAM, le swap ou le système de fichiers avant la lecture.
 
 ---
 
-## 2. Spécification du format binaire v2 (`ceed_io.c`)
 
-La clé secrète de session **n'est jamais incluse** dans le format sérialisé. Tous les entiers multi-octets et flottants IEEE-754 sont encodés en **big-endian** :
+## 2. Spécification du format binaire v3 (`ceed_io.c`)
+
+La clé secrète de session **n'est jamais incluse** dans le format sérialisé. Tous les entiers multi-octets et flottants IEEE-754 sont encodés en **big-endian**.
 
 | Décalage / Taille | Champ | Contraintes de validation (`ceed_deserialize`) |
-| --- | --- | --- |
-| `4` octets | `magic` | Doit valoir `"CEED"` (`0x43 0x45 0x45 0x44`) |
-| `1` octet | `version` | Doit valoir `2` (`CEED_FORMAT_VERSION`) |
+|---|---|---|
+| `4` octets | `magic` | Doit valoir `"CEED"` (`0x43 0x45 0x44 0x44`) |
+| `1` octet | `version` | Doit valoir `3` (`CEED_FORMAT_VERSION`) |
 | `8` octets | `n` (`uint64_t`) | Doit valoir `CEED_STATE_DIM` (`8192`) |
 | `8` octets | `payload_len` (`uint64_t`) | `<= CEED_MAX_PAYLOAD_SIZE` (`1 MiB`) |
 | `8` octets | `boosted_count` (`uint64_t`) | `<= payload_len` et `<= CEED_MAX_BOOSTED` (`2048`) |
 | `1` octet | `collapsed` (`uint8_t`) | `0` ou `1` |
 | `32` octets | `fingerprint` | Empreinte SHA-256 des amplitudes, payload, nonce et tag |
+| `32` octets | `mac` | MAC HMAC-SHA256 des métadonnées (authentification contre attaquant actif) |
 | `12` octets | `nonce` | Nonce ChaCha20-Poly1305 |
 | `16` octets | `tag` | Tag Poly1305 |
 | `payload_len` octets | `payload` | Ciphertext ChaCha20-Poly1305 |
@@ -40,9 +43,10 @@ Contrôles additionnels :
 
 ---
 
+
 ## 3. Protocole réseau TCP v2 (`ceed_net.c` / `ceed_kex.c`)
 
-Chaque trame est préfixée par un entier `uint32_t` big-endian borné à `CEED_NET_MAX_MSG_SIZE` (`16 MiB`). Les sockets utilisent un timeout (`SO_RCVTIMEO` / `SO_SNDTIMEO` = `10 s`) et ignorent `SIGPIPE`.
+Chaque trame est préfixée par un entier `uint32_t` big-endian borné à `CEED_NET_MAX_MSG_SIZE` (`16 MiB`). Les sockets utilisent un timeout (`SO_RCVTIMEO` / `SO_SNDTIMEO`) et ignorent `SIGPIPE`.
 
 1. **Serveur → Client** : clé publique éphémère X25519 `srv_pub` (`32` o).
 2. **Client → Serveur** : clé publique éphémère X25519 `cli_pub` (`32` o).
@@ -54,19 +58,20 @@ Chaque trame est préfixée par un entier `uint32_t` big-endian borné à `CEED_
 5. **Authentification mutuelle** :
    - **Serveur → Client** : `HMAC-SHA256(auth_key, "CEED-SRV-AUTH-v2" || srv_pub || cli_pub)` (`32` o)
    - **Client → Serveur** : `HMAC-SHA256(auth_key, "CEED-CLI-AUTH-v2" || srv_pub || cli_pub)` (`32` o)
-6. **Client → Serveur** : état CEED v2 sérialisé (sans clé).
-7. **Serveur** : désérialise, déchiffre via `ChaCha20-Poly1305` avec `session_key`, détruit l'état en mémoire et renvoie `"OK"`.
+6. **Client → Serveur** : état CEED v3 sérialisé (sans clé).
+7. **Serveur** : désérialise, vérifie le MAC des metadonnées, déchiffre via `ChaCha20-Poly1305` avec `session_key`, détruit l'état en mémoire et renvoie `"OK"`.
 
 ---
 
+
 ## 4. Modèle de menace (ce qui est protégé et limites réelles)
 
-### Menaces mitigées
+### Menures atténuées
 
-| Menace | Mécanisme CEED v2 | Statut |
-| --- | --- | --- |
-| Interception réseau passive / fichier disque sans clé | ChaCha20-Poly1305 + absence totale de clé dans le format v2 | Protégé |
-| Altération du ciphertext, du nonce, du tag ou des amplitudes | Tag Poly1305 + AAD + empreinte SHA-256 + rejet `NaN`/`Inf` | Protégé |
+| Menace | Mécanisme CEED v3 | Statut |
+|---|---|---|
+| Interception réseau passive / fichier disque sans clé | ChaCha20-Poly1305 + absence totale de clé dans le format v3 | Protégé |
+| Altération du ciphertext, du nonce, du tag ou des amplitudes | Tag Poly1305 + AAD + empreinte SHA-256 + MAC HMAC-SHA256 + rejet NaN/Inf | Protégé |
 | Relecture d'une même instance en mémoire ou sur disque | `collapsed = true`, `explicit_bzero`, `unlink` dès la tentative | Protégé |
 | Déni de service par allocation réseau / désérialisation malformée | Bornes `16 MiB` / `1 MiB`, `safe_mul`/`safe_add`, longueur exacte, timeouts | Protégé |
 | Attaque MITM active sur X25519 | Authentification mutuelle HMAC liée au transcript quand un PSK est configuré | Protégé avec PSK |

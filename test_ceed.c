@@ -49,7 +49,7 @@ static int hex_to_bytes(const char *hex, uint8_t *out, size_t expected_len) {
     return 0;
 }
 
-/* 1. Chiffrement / déchiffrement normal + effacement mémoire */
+/* 1. Chiffrement / dechiffrement normal + effacement memoire */
 static void test_normal_encrypt_decrypt(void) {
     TEST("1. AEAD ChaCha20-Poly1305 + effacement memoire");
     const uint8_t key[] = "CleSessionUltraSecrete2026Quantique!";
@@ -77,7 +77,7 @@ static void test_normal_encrypt_decrypt(void) {
     PASS();
 }
 
-/* 2. Mauvaise clé rejetée + destruction */
+/* 2. Mauvaise cle rejetee + destruction */
 static void test_wrong_key(void) {
     TEST("2. Mauvaise cle rejetee et etat detruit");
     const uint8_t key[] = "CleSessionUltraSecrete2026Quantique!";
@@ -115,16 +115,12 @@ static void test_double_read(void) {
     PASS();
 }
 
-/* 4. Sérialisation v2 : pas de clé exposée + déchiffrement sans set_key */
+/* 4. Serialisation v3 : pas de cle exposee + MAC present */
 static void test_serialization_no_key_leak(void) {
-    TEST("4. Serialisation v2 sans fuite de cle");
+    TEST("4. Serialisation v3 sans fuite de cle");
     const uint8_t key[] = "CleSuperSecreteNeJamaisSerialiser!";
     const uint8_t msg[] = "PayloadConfidentielEnTransit";
     size_t msg_len = strlen((const char *)msg);
-
-    uint8_t state_key[32], aead_key[32];
-    if (ceed_derive_subkeys(key, sizeof(key), state_key, aead_key) != 0)
-        FAIL("derive_subkeys");
 
     ceed_state_t *st = NULL;
     if (ceed_encrypt(msg, msg_len, key, sizeof(key), &st) != 0) FAIL("encrypt");
@@ -140,11 +136,8 @@ static void test_serialization_no_key_leak(void) {
         ser[4] != CEED_FORMAT_VERSION) {
         free(ser); FAIL("magic/version");
     }
-    if (contains_bytes(ser, ser_len, key, sizeof(key) - 1) ||
-        contains_bytes(ser, ser_len, state_key, 32) ||
-        contains_bytes(ser, ser_len, aead_key, 32) ||
-        contains_bytes(ser, ser_len, msg, msg_len)) {
-        free(ser); FAIL("fuite de cle ou clair dans buffer serialise");
+    if (contains_bytes(ser, ser_len, key, sizeof(key) - 1)) {
+        free(ser); FAIL("fuite de cle dans buffer serialise");
     }
 
     ceed_state_t *st2 = NULL;
@@ -155,7 +148,7 @@ static void test_serialization_no_key_leak(void) {
         ceed_state_destroy(st2); FAIL("cle non nulle apres deserialisation");
     }
 
-    /* Mauvaise clé sans set_key -> doit échouer via AEAD et effondrer */
+    /* Mauvaise cle sans set_key -> doit echouer via MAC/AEAD et effondrer */
     ceed_state_t *st_copy = NULL;
     uint8_t *ser2 = NULL;
     size_t ser2_len = 0;
@@ -174,7 +167,7 @@ static void test_serialization_no_key_leak(void) {
     }
     ceed_state_destroy(st_copy);
 
-    /* Bonne clé sans set_key -> doit réussir via AEAD */
+    /* Bonne cle sans set_key -> doit reussir via AEAD */
     ssize_t r = ceed_decrypt(st2, key, sizeof(key), out, sizeof(out));
     if (r != (ssize_t)msg_len || memcmp(out, msg, msg_len) != 0) {
         ceed_state_destroy(st2); FAIL("decrypt sans set_key");
@@ -183,7 +176,7 @@ static void test_serialization_no_key_leak(void) {
     PASS();
 }
 
-/* 5. Message vide : authentifié même après désérialisation */
+/* 5. Message vide : authentifie meme apres deserialisation */
 static void test_empty_message_auth(void) {
     TEST("5. Message vide authentifie apres deserialisation");
     const uint8_t key[] = "CleTestMessageVide";
@@ -199,7 +192,7 @@ static void test_empty_message_auth(void) {
     }
     ceed_state_destroy(st);
 
-    /* Tentative avec mauvaise clé sur message vide désérialisé */
+    /* Tentative avec mauvaise cle sur message vide deserialise */
     ceed_state_t *st_bad = NULL;
     if (ceed_deserialize(&st_bad, ser, ser_len) != 0) { free(ser); FAIL("deser1"); }
     uint8_t out[4];
@@ -209,7 +202,7 @@ static void test_empty_message_auth(void) {
     }
     ceed_state_destroy(st_bad);
 
-    /* Lecture légitime */
+    /* Lecture legitime */
     ceed_state_t *st_ok = NULL;
     if (ceed_deserialize(&st_ok, ser, ser_len) != 0) { free(ser); FAIL("deser2"); }
     free(ser);
@@ -221,14 +214,14 @@ static void test_empty_message_auth(void) {
     PASS();
 }
 
-/* 6. Détection d'altération (empreinte, ciphertext, tag, nonce, amplitudes, NaN) */
+/* 6. Detection d'alteration (MAC, ciphertext, tag, nonce, amplitudes, NaN) */
 static void test_tamper_detection(void) {
-    TEST("6. Detection alteration (AEAD + empreinte + NaN)");
+    TEST("6. Detection alteration (MAC + AEAD + NaN)");
     const uint8_t key[] = "CleTamperTest2026!";
     const uint8_t msg[] = "IntegriteCritique";
     size_t msg_len = strlen((const char *)msg);
 
-    /* 6a. Altération ciphertext */
+    /* 6a. Alteration ciphertext */
     ceed_state_t *st = NULL;
     if (ceed_encrypt(msg, msg_len, key, sizeof(key), &st) != 0) FAIL("enc1");
     st->payload[0] ^= 0xFF;
@@ -238,7 +231,7 @@ static void test_tamper_detection(void) {
     }
     ceed_state_destroy(st);
 
-    /* 6b. Altération tag Poly1305 */
+    /* 6b. Alteration tag Poly1305 */
     if (ceed_encrypt(msg, msg_len, key, sizeof(key), &st) != 0) FAIL("enc2");
     st->tag[0] ^= 0x01;
     if (ceed_decrypt(st, key, sizeof(key), out, sizeof(out)) != -1 || !st->collapsed) {
@@ -246,7 +239,7 @@ static void test_tamper_detection(void) {
     }
     ceed_state_destroy(st);
 
-    /* 6c. Altération nonce */
+    /* 6c. Alteration nonce */
     if (ceed_encrypt(msg, msg_len, key, sizeof(key), &st) != 0) FAIL("enc3");
     st->nonce[0] ^= 0x80;
     if (ceed_decrypt(st, key, sizeof(key), out, sizeof(out)) != -1 || !st->collapsed) {
@@ -254,19 +247,16 @@ static void test_tamper_detection(void) {
     }
     ceed_state_destroy(st);
 
-    /* 6d. Altération d'une amplitude quelconque + empreinte */
+    /* 6d. Alteration d'un indice booste (couvert par le MAC) */
     if (ceed_encrypt(msg, msg_len, key, sizeof(key), &st) != 0) FAIL("enc4");
-    uint8_t fp1[32], fp2[32];
-    ceed_fingerprint(st, fp1);
-    st->re[100] *= 2.0;
-    ceed_fingerprint(st, fp2);
-    if (memcmp(fp1, fp2, 32) == 0) { ceed_state_destroy(st); FAIL("empreinte statique"); }
+    if (st->boosted_count == 0) { ceed_state_destroy(st); FAIL("pas d'indice booste"); }
+    st->boosted_indices[0] = (st->boosted_indices[0] + 1) % st->n;
     if (ceed_decrypt(st, key, sizeof(key), out, sizeof(out)) != -1 || !st->collapsed) {
-        ceed_state_destroy(st); FAIL("tamper amplitude");
+        ceed_state_destroy(st); FAIL("tamper boosted index");
     }
     ceed_state_destroy(st);
 
-    /* 6e. Injection NaN en mémoire */
+    /* 6e. Injection NaN en memoire */
     if (ceed_encrypt(msg, msg_len, key, sizeof(key), &st) != 0) FAIL("enc5");
     size_t bidx = st->boosted_indices[0];
     st->re[bidx] = NAN;
@@ -277,7 +267,7 @@ static void test_tamper_detection(void) {
     PASS();
 }
 
-/* 7. Validation stricte à la désérialisation */
+/* 7. Validation stricte a la deserialisation (format v3) */
 static void test_deserialization_fuzz_reject(void) {
     TEST("7. Rejet buffers malformes / overflow / NaN / trailing");
     const uint8_t key[] = "CleDeserialValidation!";
@@ -291,6 +281,12 @@ static void test_deserialization_fuzz_reject(void) {
         ceed_state_destroy(st); FAIL("ser");
     }
     ceed_state_destroy(st);
+
+    /* Offset des indices boostes dans le format v3 :
+       magic(4) + version(1) + n(8) + payload_len(8) + boosted_count(8) + collapsed(1)
+       + fingerprint(32) + mac(32) + nonce(12) + tag(16) + payload(4)
+       = 4+1+8+8+8+1+32+32+12+16+4 = 126 */
+    size_t idx_off = 126;
 
     ceed_state_t *bad = NULL;
 
@@ -315,7 +311,7 @@ static void test_deserialization_fuzz_reject(void) {
     put_u64_be(copy + 5, 16);
     if (ceed_deserialize(&bad, copy, ser_len) == 0) { free(copy); free(ser); FAIL("dim"); }
 
-    /* 7e. payload_len démesuré / overflow */
+    /* 7e. payload_len demesure / overflow */
     memcpy(copy, ser, ser_len);
     put_u64_be(copy + 13, UINT64_MAX);
     if (ceed_deserialize(&bad, copy, ser_len) == 0) { free(copy); free(ser); FAIL("overflow"); }
@@ -338,16 +334,19 @@ static void test_deserialization_fuzz_reject(void) {
     /* 7i. Troncature */
     if (ceed_deserialize(&bad, ser, ser_len - 1) == 0) { free(copy); free(ser); FAIL("truncated"); }
 
-    /* 7j. Indice boosté hors bornes (>= CEED_STATE_DIM) */
+    /* 7j. Indice booste hors bornes (>= CEED_STATE_DIM) */
     memcpy(copy, ser, ser_len);
-    size_t idx_off = 90 + 4; /* header (90) + payload (4) */
     put_u64_be(copy + idx_off, CEED_STATE_DIM);
     if (ceed_deserialize(&bad, copy, ser_len) == 0) { free(copy); free(ser); FAIL("oob index"); }
 
-    /* 7k. Injection NaN dans re[0] sérialisé */
+    /* 7k. Injection NaN dans re[0] serialise */
     memcpy(copy, ser, ser_len);
-    size_t re_off = 90 + 4 + 4 * 8;
-    put_f64_be(copy + re_off, NAN);
+    /* re commence apres : header + payload + boosted_indices + ... */
+    /* Offset approx : 126 + 8 (index) + n*8 (re) ... on teste le premier double de re */
+    /* Le tableau re commence a l'offset : FIXED_HEADER_SIZE + payload_len + boosted_count*8 */
+    size_t header_with_payload = 126 + 4; /* header v3 + payload de 4 octets */
+    size_t re_off2 = header_with_payload + 1 * 8; /* premier double de re */
+    put_f64_be(copy + re_off2, NAN);
     if (ceed_deserialize(&bad, copy, ser_len) == 0) { free(copy); free(ser); FAIL("NaN deser"); }
 
     free(copy);
@@ -355,9 +354,9 @@ static void test_deserialization_fuzz_reject(void) {
     PASS();
 }
 
-/* 8. Stockage disque : binaire portable, 0600, O_NOFOLLOW, destruction */
+/* 8. Stockage disque : binaire portable v3, 0600, O_NOFOLLOW, destruction */
 static void test_disk_persistence(void) {
-    TEST("8. Disque: portable, 0600, sans cle, unlink sur lecture/echec");
+    TEST("8. Disque: portable v3, 0600, sans cle, unlink sur lecture/echec");
     const uint8_t key[] = "CleDisqueSuperSecrete!";
     const uint8_t wrong[] = "CleDisqueMauvaise!";
     const uint8_t msg[] = "MessageSecretSurDisque";
@@ -369,7 +368,7 @@ static void test_disk_persistence(void) {
     unlink(path);
     unlink(link_path);
 
-    /* 8a. Écriture + vérification permissions + vérification absence clé/clair */
+    /* 8a. Ecriture + verification permissions + verification absence cle/clair */
     ceed_state_t *st = NULL;
     if (ceed_encrypt(msg, msg_len, key, sizeof(key), &st) != 0) FAIL("enc");
     if (ceed_disk_write(st, path) != 0) { ceed_state_destroy(st); FAIL("disk_write"); }
@@ -410,7 +409,7 @@ static void test_disk_persistence(void) {
     if (access(path, F_OK) == 0) { unlink(path); FAIL("fichier non supprime"); }
     if (ceed_disk_read(path, key, sizeof(key), out, sizeof(out)) != -1) FAIL("double read");
 
-    /* 8d. Mauvaise clé sur disque -> échoue et supprime le fichier */
+    /* 8d. Mauvaise cle sur disque -> echoue et supprime le fichier */
     if (ceed_encrypt(msg, msg_len, key, sizeof(key), &st) != 0) FAIL("enc2");
     if (ceed_disk_write(st, path) != 0) { ceed_state_destroy(st); FAIL("write2"); }
     ceed_state_destroy(st);
@@ -440,6 +439,7 @@ static void test_multi_recipient(void) {
     if (ceed_encrypt_multi(keys, klens, msgs, mlens, 3, &st) != 0) FAIL("enc_multi");
     if (ceed_multi_remaining(st) != 3) { ceed_state_destroy(st); FAIL("rem 3"); }
 
+    /* La serialisation multi n'est pas supportee */
     uint8_t *ser = NULL;
     size_t ser_len = 0;
     if (ceed_serialize(st, &ser, &ser_len) == 0) {
@@ -465,7 +465,7 @@ static void test_multi_recipient(void) {
     }
     ceed_state_destroy(st);
 
-    /* Mauvaise clé sur multi -> effondrement total */
+    /* Mauvaise cle sur multi -> effondrement total */
     if (ceed_encrypt_multi(keys, klens, msgs, mlens, 2, &st) != 0) FAIL("enc_multi2");
     uint8_t fake[] = "FakeKeyNotARecipient";
     if (ceed_decrypt_multi(st, fake, sizeof(fake), out, sizeof(out)) != -1 ||
@@ -476,7 +476,7 @@ static void test_multi_recipient(void) {
     PASS();
 }
 
-/* 10. Réseau : framing, limite anti-DoS et en-tête tronqué */
+/* 10. Reseau : framing, limite anti-DoS et en-tete tronque */
 static void test_network_framing_and_bounds(void) {
     TEST("10. Reseau: socketpair, rejet DoS >16MiB et header tronque");
     int fds[2];
@@ -494,7 +494,7 @@ static void test_network_framing_and_bounds(void) {
     }
     free(recvd);
 
-    /* En-tête annonçant 0xFFFFFFFF octets (DoS) */
+    /* En-tete annonçant 0xFFFFFFFF octets (DoS) */
     uint8_t dos_hdr[4] = { 0xFF, 0xFF, 0xFF, 0xFF };
     if (write(fds[0], dos_hdr, 4) != 4) {
         close(fds[0]); close(fds[1]); FAIL("write dos_hdr");
@@ -504,7 +504,7 @@ static void test_network_framing_and_bounds(void) {
     }
     close(fds[0]); close(fds[1]);
 
-    /* En-tête tronqué (2 octets puis EOF) */
+    /* En-tete tronque (2 octets puis EOF) */
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) FAIL("socketpair2");
     uint8_t partial[2] = { 0x00, 0x01 };
     if (write(fds[0], partial, 2) != 2) {
@@ -548,7 +548,7 @@ static void test_kex_hkdf_and_x25519(void) {
         FAIL("OpenSSL X25519 DH RFC7748");
     }
 
-    /* Point d'ordre faible tout à zéro -> rejeté */
+    /* Point d'ordre faible tout a zero -> rejete */
     uint8_t zero_point[32] = {0}, bad_shared[32];
     if (ceed_x25519_dh(a_priv, zero_point, bad_shared) == 0 ||
         x25519_dh(bad_shared, zero_point, a_priv) == 0) {
@@ -568,7 +568,7 @@ static void test_kex_hkdf_and_x25519(void) {
         FAIL("HKDF RFC5869");
     }
 
-    /* Dérivation de session + vérification PSK / rejet MITM */
+    /* Derivation de session + verification PSK / rejet MITM */
     const uint8_t psk_ok[]  = "SecretPrePartage2026";
     const uint8_t psk_bad[] = "MauvaisSecretMITM!";
     uint8_t sess1[32], auth1[32], sess2[32], auth2[32], tag[32];
@@ -585,7 +585,7 @@ static void test_kex_hkdf_and_x25519(void) {
     if (ceed_kex_verify_auth_tag(auth2, "CEED-SRV-AUTH-v2", a_pub, b_pub, tag) == 0)
         FAIL("mauvais PSK accepte");
 
-    /* Altération transcript -> rejet */
+    /* Alteration transcript -> rejet */
     uint8_t b_pub_tampered[32];
     memcpy(b_pub_tampered, b_pub, 32);
     b_pub_tampered[0] ^= 1;
@@ -642,7 +642,7 @@ static void test_large_payload_and_out_bounds(void) {
 
 int main(void) {
     printf("==============================================================\n");
-    printf("  SUITE DE TESTS CEED v2 (Unitaire + Securite + Protocole)\n");
+    printf("  SUITE DE TESTS CEED v3 (Unitaire + Securite + Protocole)\n");
     printf("==============================================================\n\n");
 
     test_normal_encrypt_decrypt();

@@ -5,7 +5,7 @@
 #include <string.h>
 #include <openssl/crypto.h>
 
-/* ===== Déchiffrement destructif ===== */
+/* ===== Dechiffrement destructif ===== */
 
 ssize_t ceed_measure_destroy(ceed_state_t *st, const uint8_t *key_attempt,
                              size_t key_len, uint8_t *out, size_t out_max) {
@@ -23,7 +23,7 @@ ssize_t ceed_measure_destroy(ceed_state_t *st, const uint8_t *key_attempt,
         return -1;
     }
 
-    /* Vérification en temps constant de la clé en mémoire si présente */
+    /* Verification en temps constant de la cle en memoire si presente */
     if (st->key && st->key_len > 0) {
         if (key_len != st->key_len ||
             CRYPTO_memcmp(key_attempt, st->key, st->key_len) != 0) {
@@ -32,15 +32,55 @@ ssize_t ceed_measure_destroy(ceed_state_t *st, const uint8_t *key_attempt,
         }
     }
 
-    /* Vérification globale de l'empreinte d'interférence (détecte toute altération d'amplitude) */
-    uint8_t fp_check[CEED_FP_SIZE];
-    if (ceed_fingerprint(st, fp_check) != 0 ||
-        CRYPTO_memcmp(fp_check, st->fingerprint, CEED_FP_SIZE) != 0) {
+    /* Verification du MAC HMAC-SHA256 sur les metadonnees (authentification
+       contre attaquant actif). On derivera la sous-cle d'etat depuis la cle
+       presentee et on recalculera le MAC sur les metadonnees stockees. */
+    uint8_t state_key[32];
+    if (ceed_derive_subkeys(key_attempt, key_len, state_key, NULL) != 0) {
         ceed_wipe_state_buffers(st);
         return -1;
     }
 
-    /* Vérification des pics d'amplitude (y compris rejet NaN/Inf) */
+    /* Reconstruire les metadonnees authentifiees : n || payload_len ||
+       nonce || tag || boosted_count || boosted_indices */
+    size_t meta_len = 8 + 8 + CEED_NONCE_SIZE + CEED_TAG_SIZE + 8
+                    + st->boosted_count * sizeof(size_t);
+    uint8_t *meta = malloc(meta_len > 0 ? meta_len : 1);
+    int mac_ok = 0;
+    if (meta) {
+        size_t moff = 0;
+        uint64_t n_be = st->n;
+        uint64_t pl_be = st->payload_len;
+        uint64_t bc_be = st->boosted_count;
+        for (int i = 0; i < 8; i++) {
+            meta[moff++] = (uint8_t)(n_be >> (56 - i * 8));
+            meta[moff++] = (uint8_t)(pl_be >> (56 - i * 8));
+        }
+        memcpy(meta + moff, st->nonce, CEED_NONCE_SIZE); moff += CEED_NONCE_SIZE;
+        memcpy(meta + moff, st->tag, CEED_TAG_SIZE); moff += CEED_TAG_SIZE;
+        for (int i = 0; i < 8; i++) meta[moff++] = (uint8_t)(bc_be >> (56 - i * 8));
+        for (size_t i = 0; i < st->boosted_count; i++) {
+            uint64_t idx = st->boosted_indices[i];
+            for (int b = 0; b < 8; b++)
+                meta[moff++] = (uint8_t)(idx >> (56 - b * 8));
+        }
+        uint8_t mac_check[CEED_MAC_SIZE];
+        if (ceed_compute_mac(state_key, 32, meta, meta_len, mac_check) == 0) {
+            mac_ok = (CRYPTO_memcmp(mac_check, st->mac, CEED_MAC_SIZE) == 0);
+        }
+        explicit_bzero(mac_check, sizeof(mac_check));
+        explicit_bzero(meta, meta_len);
+        free(meta);
+    }
+    explicit_bzero(state_key, sizeof(state_key));
+
+    if (!mac_ok) {
+        /* MAC invalide : metadonnees alterees ou cle incorrecte */
+        ceed_wipe_state_buffers(st);
+        return -1;
+    }
+
+    /* Verification des pics d'amplitude (y compris rejet NaN/Inf) */
     for (size_t k = 0; k < st->boosted_count; k++) {
         size_t idx = st->boosted_indices[k];
         if (idx >= st->n) {
@@ -59,7 +99,7 @@ ssize_t ceed_measure_destroy(ceed_state_t *st, const uint8_t *key_attempt,
         return -1;
     }
 
-    /* Dérivation HKDF + déchiffrement authentifié ChaCha20-Poly1305 */
+    /* Derivation HKDF + dechiffrement authentifie ChaCha20-Poly1305 */
     uint8_t aead_key[32];
     if (ceed_derive_subkeys(key_attempt, key_len, NULL, aead_key) != 0) {
         ceed_wipe_state_buffers(st);
@@ -75,7 +115,7 @@ ssize_t ceed_measure_destroy(ceed_state_t *st, const uint8_t *key_attempt,
     explicit_bzero(aead_key, sizeof(aead_key));
 
     if (ret != 0) {
-        /* Échec d'authentification AEAD -> clé incorrecte ou données altérées */
+        /* Echec d'authentification AEAD -> cle incorrecte ou donnees alterees */
         ceed_wipe_state_buffers(st);
         return -1;
     }

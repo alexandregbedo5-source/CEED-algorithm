@@ -63,7 +63,7 @@ static double get_f64_be(const uint8_t *src) {
  */
 
 #define FIXED_HEADER_SIZE (CEED_FORMAT_MAGIC_LEN + 1 + 8 * 3 + 1 \
-                         + CEED_FP_SIZE + CEED_NONCE_SIZE + CEED_TAG_SIZE)
+                         + CEED_FP_SIZE + CEED_MAC_SIZE + CEED_NONCE_SIZE + CEED_TAG_SIZE)
 
 int ceed_serialize(const ceed_state_t *st, uint8_t **out_buf, size_t *out_len) {
     if (!st || !out_buf || !out_len) return -1;
@@ -102,6 +102,7 @@ int ceed_serialize(const ceed_state_t *st, uint8_t **out_buf, size_t *out_len) {
     buf[off++] = st->collapsed ? 1 : 0;
 
     memcpy(buf + off, st->fingerprint, CEED_FP_SIZE);   off += CEED_FP_SIZE;
+    memcpy(buf + off, st->mac, CEED_MAC_SIZE);          off += CEED_MAC_SIZE;
     memcpy(buf + off, st->nonce, CEED_NONCE_SIZE);      off += CEED_NONCE_SIZE;
     memcpy(buf + off, st->tag, CEED_TAG_SIZE);          off += CEED_TAG_SIZE;
 
@@ -177,6 +178,7 @@ int ceed_deserialize(ceed_state_t **st, const uint8_t *buf, size_t len) {
     s->collapsed     = (collapsed_u8 != 0);
 
     memcpy(s->fingerprint, buf + off, CEED_FP_SIZE);    off += CEED_FP_SIZE;
+    memcpy(s->mac,         buf + off, CEED_MAC_SIZE);   off += CEED_MAC_SIZE;
     memcpy(s->nonce,       buf + off, CEED_NONCE_SIZE); off += CEED_NONCE_SIZE;
     memcpy(s->tag,         buf + off, CEED_TAG_SIZE);   off += CEED_TAG_SIZE;
 

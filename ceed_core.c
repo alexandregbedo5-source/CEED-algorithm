@@ -256,6 +256,7 @@ int ceed_state_create(ceed_state_t **st, const uint8_t *key, size_t key_len) {
     memcpy(s->key, key, key_len);
     s->key_len = key_len;
     s->collapsed = false;
+    explicit_bzero(s->mac, sizeof(s->mac));
 
     uint8_t state_key[32];
     if (ceed_derive_subkeys(key, key_len, state_key, NULL) != 0) {
@@ -350,10 +351,46 @@ int ceed_encode(ceed_state_t *st, const uint8_t *msg, size_t msg_len) {
         }
         explicit_bzero(payload_hash, sizeof(payload_hash));
     }
+    /* Empreinte SHA-256 (detection de corruption accidentelle) */
+    if (ceed_fingerprint(st, st->fingerprint) != 0) {
+        explicit_bzero(state_key, sizeof(state_key));
+        explicit_bzero(aead_key, sizeof(aead_key));
+        return -1;
+    }
+
+    /* MAC HMAC-SHA256 sur les metadonnees (authentification contre attaquant actif).
+       Utilise state_key qui est encore valide a ce stade. */
+    /* Donnees authentifiees : n || payload_len || nonce || tag ||
+       boosted_count || boosted_indices */
+    size_t meta_len = 8 + 8 + CEED_NONCE_SIZE + CEED_TAG_SIZE + 8
+                    + st->boosted_count * sizeof(size_t);
+    uint8_t *meta = malloc(meta_len > 0 ? meta_len : 1);
+    if (meta) {
+        size_t moff = 0;
+        uint64_t n_be = st->n;
+        uint64_t pl_be = st->payload_len;
+        uint64_t bc_be = st->boosted_count;
+        for (int i = 0; i < 8; i++) {
+            meta[moff++] = (uint8_t)(n_be >> (56 - i * 8));
+            meta[moff++] = (uint8_t)(pl_be >> (56 - i * 8));
+        }
+        memcpy(meta + moff, st->nonce, CEED_NONCE_SIZE); moff += CEED_NONCE_SIZE;
+        memcpy(meta + moff, st->tag, CEED_TAG_SIZE); moff += CEED_TAG_SIZE;
+        for (int i = 0; i < 8; i++) meta[moff++] = (uint8_t)(bc_be >> (56 - i * 8));
+        for (size_t i = 0; i < st->boosted_count; i++) {
+            uint64_t idx = st->boosted_indices[i];
+            for (int b = 0; b < 8; b++)
+                meta[moff++] = (uint8_t)(idx >> (56 - b * 8));
+        }
+        ceed_compute_mac(state_key, 32, meta, meta_len, st->mac);
+        explicit_bzero(meta, meta_len);
+        free(meta);
+    }
+
     explicit_bzero(state_key, sizeof(state_key));
     ceed_normalize(st);
 
-    return ceed_fingerprint(st, st->fingerprint);
+    return 0;
 }
 
 /* ===== Empreinte d'interférence ===== */
@@ -430,6 +467,7 @@ void ceed_wipe_state_buffers(ceed_state_t *st) {
     explicit_bzero(st->nonce, CEED_NONCE_SIZE);
     explicit_bzero(st->tag, CEED_TAG_SIZE);
     explicit_bzero(st->fingerprint, CEED_FP_SIZE);
+    explicit_bzero(st->mac, CEED_MAC_SIZE);
 }
 
 void ceed_state_destroy(ceed_state_t *st) {
